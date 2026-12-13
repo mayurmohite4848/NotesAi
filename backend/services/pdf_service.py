@@ -2,6 +2,7 @@ import os
 import io
 import re
 from datetime import datetime
+from xml.sax.saxutils import escape as xml_escape
 from PIL import Image
 from reportlab.lib.pagesizes import letter
 from reportlab.lib import colors
@@ -51,6 +52,24 @@ def split_pdf_to_images(pdf_path, output_dir):
         print(f"[PDF Service] Error splitting PDF {pdf_path}: {e}")
 
     return extracted_images
+
+def _format_pdf_text(text, allow_markdown=True):
+    """Escapes XML special chars for ReportLab and optionally converts **bold**/*italic* safely."""
+    safe = xml_escape(str(text or ""))
+    if not allow_markdown:
+        return safe
+    safe = re.sub(r'\*\*(.+?)\*\*', r'<b>\1</b>', safe)
+    safe = re.sub(r'(?<!\*)\*(?!\*)(.+?)(?<!\*)\*(?!\*)', r'<i>\1</i>', safe)
+    return safe
+
+
+def _safe_paragraph(text, style, allow_markdown=True):
+    """Builds a ReportLab Paragraph, falling back to plain escaped text if markup parsing fails."""
+    try:
+        return Paragraph(_format_pdf_text(text, allow_markdown=allow_markdown), style)
+    except Exception:
+        return Paragraph(_format_pdf_text(text, allow_markdown=False), style)
+
 
 def generate_notebook_pdf(notebook, output_stream):
     """
@@ -121,12 +140,12 @@ def generate_notebook_pdf(notebook, output_stream):
     story = []
 
     # 1. Cover / Header Banner
-    story.append(Paragraph(notebook.get('title', 'Notebook Notes'), title_style))
-    sub = f"Subject: {notebook.get('subject_tag', 'General')}  |  Total Pages: {len(notebook.get('pages', []))}  |  Generated: {datetime.now().strftime('%b %d, %Y')}"
+    story.append(_safe_paragraph(notebook.get('title', 'Notebook Notes'), title_style, allow_markdown=False))
+    sub = f"Subject: {xml_escape(str(notebook.get('subject_tag', 'General')))}  |  Total Pages: {len(notebook.get('pages', []))}  |  Generated: {datetime.now().strftime('%b %d, %Y')}"
     story.append(Paragraph(sub, subtitle_style))
     
     if notebook.get('description'):
-        story.append(Paragraph(f"<b>Description:</b> {notebook.get('description')}", body_style))
+        story.append(Paragraph(f"<b>Description:</b> {xml_escape(str(notebook.get('description')))}", body_style))
         story.append(Spacer(1, 10))
 
     story.append(HRFlowable(width="100%", thickness=1.5, color=colors.HexColor('#6366f1'), spaceAfter=20))
@@ -138,7 +157,7 @@ def generate_notebook_pdf(notebook, output_stream):
         toc_data = []
         for p in pages:
             p_num = p.get('page_number', 1)
-            p_title = p.get('title') or f"Page {p_num}"
+            p_title = xml_escape(str(p.get('title') or f"Page {p_num}"))
             toc_data.append([
                 Paragraph(f"<b>Page {p_num}:</b> {p_title}", body_style)
             ])
@@ -159,7 +178,7 @@ def generate_notebook_pdf(notebook, output_stream):
             story.append(PageBreak())
 
         p_num = p.get('page_number', idx + 1)
-        p_title = p.get('title') or f"Page {p_num}"
+        p_title = xml_escape(str(p.get('title') or f"Page {p_num}"))
         
         # Header
         story.append(Paragraph(f"Page {p_num} &mdash; {p_title}", page_heading_style))
@@ -172,15 +191,10 @@ def generate_notebook_pdf(notebook, output_stream):
             if not line_clean:
                 story.append(Spacer(1, 4))
                 continue
-            
-            # Simple markdown bold replacement for ReportLab
-            formatted_line = re.sub(r'\*\*(.*?)\*\*', r'<b>\1</b>', line_clean)
-            formatted_line = re.sub(r'\*(.*?)\*', r'<i>\1</i>', formatted_line)
-            
+
             if line_clean.startswith('#'):
-                header_level = len(re.match(r'^#+', line_clean).group(0))
                 header_text = line_clean.lstrip('#').strip()
-                story.append(Paragraph(f"<b>{header_text}</b>", ParagraphStyle(
+                story.append(_safe_paragraph(header_text, ParagraphStyle(
                     'SubHead',
                     parent=body_style,
                     fontName='Helvetica-Bold',
@@ -188,16 +202,16 @@ def generate_notebook_pdf(notebook, output_stream):
                     spaceBefore=8,
                     spaceAfter=4,
                     textColor=colors.HexColor('#1e293b')
-                )))
+                ), allow_markdown=False))
             elif line_clean.startswith('-') or line_clean.startswith('*') or line_clean.startswith('•'):
                 bullet_text = line_clean.lstrip('-*• ').strip()
-                story.append(Paragraph(f"&bull; {bullet_text}", ParagraphStyle('Bullet', parent=body_style, leftIndent=12)))
+                story.append(_safe_paragraph(f"• {bullet_text}", ParagraphStyle('Bullet', parent=body_style, leftIndent=12)))
             else:
-                story.append(Paragraph(formatted_line, body_style))
+                story.append(_safe_paragraph(line_clean, body_style))
 
         # Footer notes
         story.append(Spacer(1, 15))
-        story.append(Paragraph(f"Digitized with NoteExtract AI &bull; {notebook.get('title', 'Notebook')}", meta_style))
+        story.append(Paragraph(f"Digitized with NoteExtract AI &bull; {xml_escape(str(notebook.get('title', 'Notebook')))}", meta_style))
 
     doc.build(story)
 
@@ -294,11 +308,11 @@ def generate_single_note_pdf(note, output_stream):
 
     # Title & Metadata
     title_text = note.get('title') or "Untitled Note"
-    story.append(Paragraph(title_text, title_style))
+    story.append(_safe_paragraph(title_text, title_style, allow_markdown=False))
 
     tags = note.get('tags', [])
-    tags_str = ", ".join([f"#{t}" for t in tags]) if tags else "None"
-    created = note.get('created_at', datetime.now().strftime('%b %d, %Y'))
+    tags_str = ", ".join([f"#{xml_escape(str(t))}" for t in tags]) if tags else "None"
+    created = xml_escape(str(note.get('created_at', datetime.now().strftime('%b %d, %Y'))))
     sub_text = f"Tags: {tags_str}  |  Date: {created}  |  Digitized with NoteExtract AI"
     story.append(Paragraph(sub_text, subtitle_style))
     story.append(HRFlowable(width="100%", thickness=1.5, color=colors.HexColor('#6366f1'), spaceAfter=16))
@@ -306,7 +320,7 @@ def generate_single_note_pdf(note, output_stream):
     # AI Insights (if available)
     if note.get('ai_insights'):
         insights_data = [[
-            Paragraph(f"<b>AI Summary & Key Takeaways:</b><br/>{note['ai_insights']}", ai_style)
+            Paragraph(f"<b>AI Summary &amp; Key Takeaways:</b><br/>{xml_escape(str(note['ai_insights']))}", ai_style)
         ]]
         insights_table = Table(insights_data, colWidths=[520])
         insights_table.setStyle(TableStyle([
@@ -326,12 +340,9 @@ def generate_single_note_pdf(note, output_stream):
             story.append(Spacer(1, 4))
             continue
 
-        formatted_line = re.sub(r'\*\*(.*?)\*\*', r'<b>\1</b>', line_clean)
-        formatted_line = re.sub(r'\*(.*?)\*', r'<i>\1</i>', formatted_line)
-
         if line_clean.startswith('#'):
             header_text = line_clean.lstrip('#').strip()
-            story.append(Paragraph(f"<b>{header_text}</b>", ParagraphStyle(
+            story.append(_safe_paragraph(header_text, ParagraphStyle(
                 'SubHead',
                 parent=body_style,
                 fontName='Helvetica-Bold',
@@ -340,12 +351,12 @@ def generate_single_note_pdf(note, output_stream):
                 spaceBefore=8,
                 spaceAfter=4,
                 textColor=colors.HexColor('#0f172a')
-            )))
+            ), allow_markdown=False))
         elif line_clean.startswith('-') or line_clean.startswith('*') or line_clean.startswith('•'):
             bullet_text = line_clean.lstrip('-*• ').strip()
-            story.append(Paragraph(f"&bull; {bullet_text}", ParagraphStyle('Bullet', parent=body_style, leftIndent=12)))
+            story.append(_safe_paragraph(f"• {bullet_text}", ParagraphStyle('Bullet', parent=body_style, leftIndent=12)))
         else:
-            story.append(Paragraph(formatted_line, body_style))
+            story.append(_safe_paragraph(line_clean, body_style))
 
     story.append(Spacer(1, 20))
     story.append(HRFlowable(width="100%", thickness=0.75, color=colors.HexColor('#e2e8f0'), spaceAfter=8))

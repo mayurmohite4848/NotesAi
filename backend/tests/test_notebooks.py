@@ -99,6 +99,23 @@ class TestNotebooks(unittest.TestCase):
         self.assertIn("## Page 1: Limits Definition", md_text)
         self.assertIn("## Page 2: Power Rule", md_text)
 
+        # Test XML-special characters (&, <, >) in PDF generation
+        special_nb = {
+            "title": "ML & AI <Foundations>",
+            "description": "Compare O(n) < O(n^2) & R&D notes",
+            "subject_tag": "CS & AI",
+            "pages": [
+                {
+                    "page_number": 1,
+                    "title": "Inequalities: x < y & y > z",
+                    "content": "# Heading & Subhead\n- Bullet with **bold & ampersand** and x < 5\n*Unclosed asterisk & angle <tag>"
+                }
+            ]
+        }
+        special_buf = io.BytesIO()
+        generate_notebook_pdf(special_nb, special_buf)
+        self.assertTrue(special_buf.getvalue().startswith(b'%PDF'))
+
     def test_api_notebook_endpoints(self):
         # 1. Create Notebook via API
         res = self.client.post("/api/notebooks", json={

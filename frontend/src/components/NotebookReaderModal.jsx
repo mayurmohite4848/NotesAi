@@ -40,6 +40,7 @@ export default function NotebookReaderModal({
   const [notebook, setNotebook] = useState(null);
   const [loading, setLoading] = useState(true);
   const [addingPages, setAddingPages] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState('');
   const [activePageIndex, setActivePageIndex] = useState(initialPageIndex || 0);
   const [savingPage, setSavingPage] = useState(false);
   const [copied, setCopied] = useState(false);
@@ -68,6 +69,12 @@ export default function NotebookReaderModal({
   const [pageContent, setPageContent] = useState('');
   const [pageViewMode, setPageViewMode] = useState('preview'); // 'edit' | 'preview'
   const uploadInputRef = useRef(null);
+  const onCloseRef = useRef(onClose);
+  const showToastRef = useRef(showToast);
+  useEffect(() => {
+    onCloseRef.current = onClose;
+    showToastRef.current = showToast;
+  }, [onClose, showToast]);
 
   // Fetch full notebook with all pages
   const fetchNotebook = useCallback(async (targetPageIndex = null) => {
@@ -84,12 +91,12 @@ export default function NotebookReaderModal({
         setActivePageIndex(safeIdx);
       }
     } catch (err) {
-      if (showToast) showToast(err.message || 'Failed to load notebook.', 'error');
-      onClose();
+      if (showToastRef.current) showToastRef.current(err.message || 'Failed to load notebook.', 'error');
+      if (onCloseRef.current) onCloseRef.current();
     } finally {
       setLoading(false);
     }
-  }, [notebookId, initialPageIndex, showToast, onClose]);
+  }, [notebookId, initialPageIndex]);
 
   useEffect(() => {
     fetchNotebook();
@@ -200,28 +207,26 @@ export default function NotebookReaderModal({
     let totalAdded = 0;
 
     try {
-      const isSinglePdf = files.length === 1 && files[0].name.toLowerCase().endsWith('.pdf');
-      const chunkSize = isSinglePdf ? 1 : 4;
-
-      for (let i = 0; i < files.length; i += chunkSize) {
-        const chunk = files.slice(i, i + chunkSize);
-        const res = await api.addNotebookPages(notebookId, chunk);
-        totalAdded += res.pages ? res.pages.length : chunk.length;
+      for (let i = 0; i < files.length; i += 1) {
+        setUploadProgress(`${i + 1}/${files.length}`);
+        const res = await api.addNotebookPages(notebookId, [files[i]]);
+        totalAdded += res.pages ? res.pages.length : 1;
         if (res.notebook) {
           setNotebook(res.notebook);
         }
       }
 
-      if (showToast) showToast(`Added and transcribed ${totalAdded} new page(s)!`, 'success');
+      if (showToastRef.current) showToastRef.current(`Added and transcribed ${totalAdded} new page(s)!`, 'success');
       await fetchNotebook(startPageIdx);
       if (onNotebookUpdated) onNotebookUpdated();
     } catch (err) {
-      // Refresh in case earlier chunks or backend processing still persisted pages
+      console.error('[Add Pages Error]', err);
       await fetchNotebook(totalAdded > 0 ? startPageIdx : activePageIndex);
-      if (onNotebookUpdated) onNotebookUpdated();
-      if (showToast) showToast(err.message || 'Failed to add pages from images.', 'error');
+      if (totalAdded > 0 && onNotebookUpdated) onNotebookUpdated();
+      if (showToastRef.current) showToastRef.current(err.message || 'Failed to add pages from images.', 'error');
     } finally {
       setAddingPages(false);
+      setUploadProgress('');
       if (uploadInputRef.current) uploadInputRef.current.value = '';
     }
   };
@@ -492,7 +497,7 @@ export default function NotebookReaderModal({
               {addingPages ? (
                 <>
                   <Loader2 size={14} className="animate-spin" />
-                  <span>Transcribing...</span>
+                  <span>{uploadProgress ? `Adding ${uploadProgress}...` : 'Transcribing...'}</span>
                 </>
               ) : (
                 <>

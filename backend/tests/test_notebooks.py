@@ -155,5 +155,25 @@ class TestNotebooks(unittest.TestCase):
         self.assertEqual(nb["pages"][2]["page_number"], 3)
         self.assertTrue(nb["pages"][0]["image_filename"].endswith(".png"))
 
+        # Append 3 more image pages and verify sequential page numbering & full notebook return
+        more_images = []
+        for i in range(3):
+            img = Image.new("RGB", (100, 100), color=(200, i * 40, 100))
+            buf = io.BytesIO()
+            img.save(buf, format="PNG")
+            buf.seek(0)
+            more_images.append((buf, f"extra_page_{i+1}.png"))
+
+        add_res = self.client.post(
+            f"/api/notebooks/{nb['id']}/pages",
+            data={"files": more_images},
+            content_type="multipart/form-data"
+        )
+        self.assertEqual(add_res.status_code, 201)
+        add_data = add_res.get_json()
+        self.assertEqual(len(add_data["pages"]), 3)
+        self.assertEqual(len(add_data["notebook"]["pages"]), 6)
+        self.assertEqual([p["page_number"] for p in add_data["notebook"]["pages"]], [1, 2, 3, 4, 5, 6])
+
 if __name__ == "__main__":
     unittest.main()

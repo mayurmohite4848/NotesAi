@@ -210,7 +210,7 @@ export const api = {
       method: 'POST',
       headers,
       body: formData,
-      timeout: 120000
+      timeout: 180000
     });
   },
 
@@ -229,7 +229,8 @@ export const api = {
     return request(`/api/notebooks/${notebookId}/pages`, {
       method: 'POST',
       headers,
-      body: formData
+      body: formData,
+      timeout: 180000
     });
   },
 
@@ -245,7 +246,8 @@ export const api = {
       return request(`/api/notebooks/${notebookId}/pages`, {
         method: 'POST',
         headers: apiKey ? { 'X-Gemini-Key': apiKey } : {},
-        body: formData
+        body: formData,
+        timeout: 120000
       });
     } else {
       return request(`/api/notebooks/${notebookId}/pages`, {

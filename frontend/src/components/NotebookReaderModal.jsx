@@ -192,17 +192,33 @@ export default function NotebookReaderModal({
 
   // Upload multiple new photos or PDF to append to notebook
   const handleUploadNewPages = async (e) => {
-    const files = e.target.files;
-    if (!files || files.length === 0) return;
+    const files = Array.from(e.target.files || []);
+    if (files.length === 0) return;
 
     setAddingPages(true);
+    const startPageIdx = totalPages;
+    let totalAdded = 0;
+
     try {
-      const res = await api.addNotebookPages(notebookId, Array.from(files));
-      const addedCount = res.pages ? res.pages.length : 1;
-      if (showToast) showToast(`Added and transcribed ${addedCount} new page(s)!`, 'success');
-      await fetchNotebook(totalPages);
+      const isSinglePdf = files.length === 1 && files[0].name.toLowerCase().endsWith('.pdf');
+      const chunkSize = isSinglePdf ? 1 : 4;
+
+      for (let i = 0; i < files.length; i += chunkSize) {
+        const chunk = files.slice(i, i + chunkSize);
+        const res = await api.addNotebookPages(notebookId, chunk);
+        totalAdded += res.pages ? res.pages.length : chunk.length;
+        if (res.notebook) {
+          setNotebook(res.notebook);
+        }
+      }
+
+      if (showToast) showToast(`Added and transcribed ${totalAdded} new page(s)!`, 'success');
+      await fetchNotebook(startPageIdx);
       if (onNotebookUpdated) onNotebookUpdated();
     } catch (err) {
+      // Refresh in case earlier chunks or backend processing still persisted pages
+      await fetchNotebook(totalAdded > 0 ? startPageIdx : activePageIndex);
+      if (onNotebookUpdated) onNotebookUpdated();
       if (showToast) showToast(err.message || 'Failed to add pages from images.', 'error');
     } finally {
       setAddingPages(false);

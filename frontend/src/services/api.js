@@ -300,10 +300,15 @@ export const api = {
       : `${API_BASE}${url.startsWith('/') ? url : `/${url}`}`;
 
     try {
+      const token = await getSessionToken();
+      const headers = {
+        'Accept': '*/*'
+      };
+      if (token) {
+        headers['Authorization'] = `Bearer ${token}`;
+      }
       const response = await fetch(targetUrl, {
-        headers: {
-          'Accept': '*/*'
-        }
+        headers
       });
 
       if (!response.ok) {

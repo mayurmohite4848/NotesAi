@@ -27,11 +27,13 @@ load_env_file()
 
 from flask import Flask, send_from_directory, jsonify, request
 from flask_cors import CORS
-from backend.db import init_db
+from backend.db import init_db, is_postgres_active
 from backend.routes.notes import notes_bp
 from backend.routes.notebooks import notebooks_bp
 from backend.routes.telemetry import telemetry_bp
 from backend.routes.demo import demo_bp
+from backend.services.auth_service import get_jwt_secret, inspect_supabase_token
+from backend.services.storage_service import is_cloud_storage_configured
 
 def create_app(test_config=None):
     """Application factory for the Flask backend."""
@@ -52,17 +54,21 @@ def create_app(test_config=None):
     if test_config:
         app.config.update(test_config)
 
-    # Initialize Database
-    init_db(app.config["DATABASE_PATH"])
+    db_target = None
+    if app.config.get("TESTING") and not app.config.get("DATABASE_URL"):
+        db_target = app.config["DATABASE_PATH"]
 
-    # Auto-seed initial demo samples if database is brand new (e.g. Render container reboot)
+    # Initialize Database (PostgreSQL when DATABASE_URL is configured, else SQLite)
+    init_db(db_target)
+
+    # Auto-seed initial demo samples if database is brand new
     if not app.config.get("TESTING"):
         try:
             from backend.db import get_all_notes
-            existing = get_all_notes(db_path=app.config["DATABASE_PATH"])
+            existing = get_all_notes(db_path=db_target)
             if len(existing) == 0:
                 from backend.routes.demo import seed_demo_data_internal
-                seed_demo_data_internal(db_path=app.config["DATABASE_PATH"])
+                seed_demo_data_internal(db_path=db_target)
                 print("[App] Empty database detected on startup - auto-seeded demo notes & notebooks.")
         except Exception as e:
             print(f"[App] Startup auto-seed warning: {e}")
@@ -94,33 +100,26 @@ def create_app(test_config=None):
     # Health check endpoint
     @app.route("/api/health", methods=["GET"])
     def health_check():
-        jwt_secret = os.environ.get("SUPABASE_JWT_SECRET", "").strip()
+        jwt_secret = get_jwt_secret()
         return jsonify({
             "status": "healthy",
             "service": "Flask Notes & Image Extraction API",
-            "version": "2.1.0",
+            "version": "2.2.0",
+            "database_backend": "postgres" if is_postgres_active() else "sqlite",
+            "cloud_storage_ready": is_cloud_storage_configured(),
             "supabase_auth_ready": bool(jwt_secret)
         }), 200
 
     # Supabase Auth Verification & Diagnostics endpoint
     @app.route("/api/auth/status", methods=["GET"])
     def auth_status():
-        jwt_secret = os.environ.get("SUPABASE_JWT_SECRET", "").strip()
+        jwt_secret = get_jwt_secret()
         auth_header = request.headers.get("Authorization", "")
         token_info = None
 
         if auth_header and auth_header.startswith("Bearer "):
             token = auth_header.split(" ", 1)[1].strip()
-            try:
-                import jwt as pyjwt
-                if jwt_secret:
-                    payload = pyjwt.decode(token, jwt_secret, algorithms=["HS256"], audience="authenticated")
-                    token_info = {"valid": True, "user_id": payload.get("sub"), "email": payload.get("email")}
-                else:
-                    payload = pyjwt.decode(token, options={"verify_signature": False})
-                    token_info = {"valid": "unverified (no secret set)", "user_id": payload.get("sub"), "email": payload.get("email")}
-            except Exception as e:
-                token_info = {"valid": False, "error": str(e)}
+            _, token_info = inspect_supabase_token(token)
 
         return jsonify({
             "supabase_jwt_configured": bool(jwt_secret),

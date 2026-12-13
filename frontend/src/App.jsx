@@ -183,7 +183,7 @@ export default function App() {
 
     setLoading(false);
     setRefreshing(false);
-  }, [searchQuery, selectedTag, selectedSubject, showFavoritesOnly, sortBy, sortOrder]);
+  }, [searchQuery, selectedTag, selectedSubject, showFavoritesOnly, sortBy, sortOrder, currentUser?.id]);
 
   useEffect(() => {
     loadData();

@@ -2,6 +2,7 @@ import json
 from flask import Blueprint, jsonify, request, current_app
 try:
     from backend.db import (
+        is_postgres_active,
         get_db_connection,
         create_note,
         get_all_notes,
@@ -195,8 +196,8 @@ def seed_demo_data_internal(db_path=None):
     Core internal helper to populate demo notes and multi-page notebooks.
     Can be invoked by HTTP endpoint or on startup if database is empty.
     """
-    if not db_path:
-        db_path = current_app.config.get("DATABASE_PATH")
+    if not db_path and not is_postgres_active():
+        db_path = current_app.config.get("DATABASE_PATH") if current_app else None
 
     # 1. Clear any existing demo-tagged notes & notebooks to allow idempotent re-seeding
     existing_notes = get_all_notes(tag="demo", db_path=db_path)
@@ -215,6 +216,7 @@ def seed_demo_data_internal(db_path=None):
         tags=SAMPLE_NOTE_1["tags"],
         ai_insights=SAMPLE_NOTE_1["ai_insights"],
         is_favorite=SAMPLE_NOTE_1["is_favorite"],
+        is_demo=True,
         db_path=db_path
     )
 
@@ -226,6 +228,7 @@ def seed_demo_data_internal(db_path=None):
         tags=SAMPLE_NOTE_2["tags"],
         ai_insights=SAMPLE_NOTE_2["ai_insights"],
         is_favorite=SAMPLE_NOTE_2["is_favorite"],
+        is_demo=True,
         db_path=db_path
     )
 
@@ -236,6 +239,7 @@ def seed_demo_data_internal(db_path=None):
         subject_tag=SAMPLE_NOTEBOOK["subject_tag"],
         cover_color=SAMPLE_NOTEBOOK["cover_color"],
         is_favorite=SAMPLE_NOTEBOOK["is_favorite"],
+        is_demo=True,
         db_path=db_path
     )
 
@@ -266,7 +270,7 @@ def seed_demo_samples():
     with LaTeX math formulas and Mermaid architecture diagrams.
     """
     try:
-        db_path = current_app.config.get("DATABASE_PATH")
+        db_path = None if is_postgres_active() else current_app.config.get("DATABASE_PATH")
         result = seed_demo_data_internal(db_path=db_path)
 
         return jsonify({
@@ -286,7 +290,7 @@ def seed_demo_samples():
 def clear_demo_samples():
     """Removes all demo-tagged notes and sample notebooks."""
     try:
-        db_path = current_app.config.get("DATABASE_PATH")
+        db_path = None if is_postgres_active() else current_app.config.get("DATABASE_PATH")
         existing_notes = get_all_notes(tag="demo", db_path=db_path)
         removed_notes = 0
         for n in existing_notes:

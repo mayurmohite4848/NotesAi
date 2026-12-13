@@ -14,11 +14,14 @@ from backend.db import (
     delete_note,
     get_stats
 )
+from backend.services.auth_service import optional_auth
 from backend.services.image_processor import process_and_save_image, generate_minimal_ai_enhancements
 from backend.services.ocr_service import CANDIDATE_GEMINI_MODELS
 from backend.services.pdf_service import generate_single_note_pdf, generate_single_note_markdown
+from backend.services.storage_service import persist_image_file, delete_stored_image
 
 notes_bp = Blueprint("notes_bp", __name__)
+
 
 @notes_bp.route("/api/verify-key", methods=["POST"])
 def verify_gemini_key():
@@ -29,7 +32,6 @@ def verify_gemini_key():
         return jsonify({"valid": False, "error": "No API key provided."}), 400
 
     last_error = ""
-    # Test with google-genai interactions SDK first
     for model_name in CANDIDATE_GEMINI_MODELS:
         try:
             from google import genai
@@ -47,7 +49,6 @@ def verify_gemini_key():
         except Exception as sdk_ex:
             last_error = str(sdk_ex)
 
-    # Test with direct Interactions REST endpoint
     for model_name in CANDIDATE_GEMINI_MODELS:
         try:
             url = "https://generativelanguage.googleapis.com/v1beta/interactions"
@@ -87,9 +88,11 @@ def verify_gemini_key():
         "error": f"API Key verification failed: {last_error}"
     }), 400
 
+
 @notes_bp.route("/api/notes", methods=["GET"])
+@optional_auth
 def list_notes():
-    """Returns a list of all notes with search, tag filtering, and sorting."""
+    """Returns a list of all notes accessible to the current user (or guest)."""
     search = request.args.get("search", "").strip() or None
     tag = request.args.get("tag", "").strip() or None
     fav_param = request.args.get("favorite", "").lower()
@@ -102,19 +105,24 @@ def list_notes():
         tag=tag,
         favorite_only=favorite_only,
         sort_by=sort_by,
-        order=order
+        order=order,
+        user_id=request.user_id
     )
     return jsonify({"notes": notes, "count": len(notes)}), 200
 
+
 @notes_bp.route("/api/notes/<int:note_id>", methods=["GET"])
+@optional_auth
 def get_single_note(note_id):
     """Returns details of a specific note."""
-    note = get_note_by_id(note_id)
+    note = get_note_by_id(note_id, user_id=request.user_id)
     if not note:
         return jsonify({"error": "Note not found."}), 404
     return jsonify({"note": note}), 200
 
+
 @notes_bp.route("/api/notes", methods=["POST"])
+@optional_auth
 def create_new_note():
     """Creates a single new note."""
     data = request.get_json() or {}
@@ -145,7 +153,8 @@ def create_new_note():
         source_image_filename=source_image_filename,
         segment_index=segment_index,
         tags=tags,
-        is_favorite=is_favorite
+        is_favorite=is_favorite,
+        user_id=request.user_id
     )
 
     return jsonify({
@@ -153,7 +162,9 @@ def create_new_note():
         "note": new_note
     }), 201
 
+
 @notes_bp.route("/api/notes/batch", methods=["POST"])
+@optional_auth
 def create_batch_notes():
     """Creates multiple notes in a single batch operation."""
     data = request.get_json() or {}
@@ -185,7 +196,7 @@ def create_batch_notes():
             "is_favorite": bool(item.get("is_favorite", False))
         })
 
-    created_notes = batch_create_notes(notes_to_insert)
+    created_notes = batch_create_notes(notes_to_insert, user_id=request.user_id)
 
     return jsonify({
         "message": f"Successfully created {len(created_notes)} note(s).",
@@ -193,13 +204,11 @@ def create_batch_notes():
         "count": len(created_notes)
     }), 201
 
+
 @notes_bp.route("/api/notes/<int:note_id>", methods=["PUT"])
+@optional_auth
 def modify_note(note_id):
     """Updates an existing note's metadata or text content."""
-    note = get_note_by_id(note_id)
-    if not note:
-        return jsonify({"error": "Note not found."}), 404
-
     data = request.get_json() or {}
 
     title = data.get("title")
@@ -219,18 +228,23 @@ def modify_note(note_id):
         content=content,
         tags=tags,
         is_favorite=is_favorite,
-        ai_insights=ai_insights
+        ai_insights=ai_insights,
+        user_id=request.user_id
     )
+    if not updated:
+        return jsonify({"error": "Note not found."}), 404
 
     return jsonify({
         "message": "Note updated successfully.",
         "note": updated
     }), 200
 
+
 @notes_bp.route("/api/notes/<int:note_id>/enhance-ai", methods=["POST"])
+@optional_auth
 def trigger_ai_enhancement(note_id):
     """Generates zero-cost minimal AI insights for an existing note."""
-    note = get_note_by_id(note_id)
+    note = get_note_by_id(note_id, user_id=request.user_id)
     if not note:
         return jsonify({"error": "Note not found."}), 404
 
@@ -244,8 +258,11 @@ def trigger_ai_enhancement(note_id):
 
     updated = update_note(
         note_id=note_id,
-        ai_insights=insights
+        ai_insights=insights,
+        user_id=request.user_id
     )
+    if not updated:
+        return jsonify({"error": "Note not found."}), 404
 
     return jsonify({
         "message": "AI insights generated.",
@@ -253,33 +270,32 @@ def trigger_ai_enhancement(note_id):
         "note": updated
     }), 200
 
+
 @notes_bp.route("/api/notes/<int:note_id>", methods=["DELETE"])
+@optional_auth
 def remove_note(note_id):
-    """Deletes a note and removes any associated image files from disk."""
-    deleted_note = delete_note(note_id)
+    """Deletes a note and removes any associated image files from disk or cloud storage."""
+    deleted_note = delete_note(note_id, user_id=request.user_id)
     if not deleted_note:
         return jsonify({"error": "Note not found."}), 404
 
-    upload_folder = current_app.config.get("UPLOAD_FOLDER")
-    if upload_folder:
-        fn = deleted_note.get("image_filename")
-        if fn:
-            file_on_disk = os.path.join(upload_folder, fn)
-            if os.path.exists(file_on_disk):
-                try:
-                    os.remove(file_on_disk)
-                except Exception as e:
-                    current_app.logger.warning(f"Could not delete file {file_on_disk}: {e}")
+    delete_stored_image(
+        deleted_note.get("image_path"),
+        upload_folder=current_app.config.get("UPLOAD_FOLDER"),
+        image_filename=deleted_note.get("image_filename")
+    )
 
     return jsonify({
         "message": "Note deleted successfully.",
         "id": note_id
     }), 200
 
+
 @notes_bp.route("/api/notes/<int:note_id>/export-pdf", methods=["GET"])
+@optional_auth
 def export_note_pdf(note_id):
     """Builds and streams a clean printable PDF document for a single note."""
-    note = get_note_by_id(note_id)
+    note = get_note_by_id(note_id, user_id=request.user_id)
     if not note:
         return jsonify({"error": "Note not found."}), 404
 
@@ -295,10 +311,12 @@ def export_note_pdf(note_id):
         download_name=f"{clean_filename}.pdf"
     )
 
+
 @notes_bp.route("/api/notes/<int:note_id>/export-md", methods=["GET"])
+@optional_auth
 def export_note_markdown(note_id):
     """Streams a formatted Markdown document for a single note."""
-    note = get_note_by_id(note_id)
+    note = get_note_by_id(note_id, user_id=request.user_id)
     if not note:
         return jsonify({"error": "Note not found."}), 404
 
@@ -310,7 +328,9 @@ def export_note_markdown(note_id):
         headers={"Content-Disposition": f"attachment; filename={clean_filename}.md"}
     )
 
+
 @notes_bp.route("/api/upload", methods=["POST"])
+@optional_auth
 def upload_image_and_process():
     """
     Handles image uploads, transcribes plain text (Gemini Interactions API or local),
@@ -325,7 +345,7 @@ def upload_image_and_process():
 
     upload_folder = current_app.config["UPLOAD_FOLDER"]
     api_key = (request.headers.get("X-Gemini-Key") or request.form.get("gemini_api_key") or "").strip()
-    
+
     print(f"[Upload] Received file: {file.filename}, API key present: {bool(api_key)}")
 
     try:
@@ -336,6 +356,7 @@ def upload_image_and_process():
         print(f"[Upload] Error: {exc}")
         return jsonify({"error": f"Failed to process image: {str(exc)}"}), 500
 
+    image_url = persist_image_file(processed["file_path"], processed["filename"], user_id=request.user_id)
     auto_save = request.form.get("auto_save", "").lower() in ("true", "1", "yes")
 
     draft_data = {
@@ -343,7 +364,7 @@ def upload_image_and_process():
         "content": processed["suggested_content"],
         "extracted_text": processed["extracted_text"],
         "image_filename": processed["filename"],
-        "image_url": f"/api/uploads/{processed['filename']}",
+        "image_url": image_url,
         "image_metadata": processed["metadata"],
         "ai_insights": processed["ai_insights"],
         "tags": processed["suggested_tags"],
@@ -360,7 +381,7 @@ def upload_image_and_process():
                     "content": s["content"],
                     "extracted_text": s.get("extracted_text", s.get("content", "")),
                     "image_filename": processed["filename"],
-                    "image_path": f"/api/uploads/{processed['filename']}",
+                    "image_path": image_url,
                     "image_metadata": processed["metadata"],
                     "ai_insights": processed["ai_insights"],
                     "tags": s.get("tags", ["notes"]),
@@ -374,7 +395,7 @@ def upload_image_and_process():
                 "content": processed["suggested_content"],
                 "extracted_text": processed["extracted_text"],
                 "image_filename": processed["filename"],
-                "image_path": f"/api/uploads/{processed['filename']}",
+                "image_path": image_url,
                 "image_metadata": processed["metadata"],
                 "ai_insights": processed["ai_insights"],
                 "tags": processed["suggested_tags"],
@@ -383,7 +404,7 @@ def upload_image_and_process():
                 "is_favorite": False
             })
 
-        created = batch_create_notes(notes_to_insert)
+        created = batch_create_notes(notes_to_insert, user_id=request.user_id)
         return jsonify({
             "message": f"Successfully created {len(created)} note(s) from image.",
             "notes": created,
@@ -395,20 +416,24 @@ def upload_image_and_process():
         "draft": draft_data
     }), 200
 
+
 @notes_bp.route("/api/stats", methods=["GET"])
+@optional_auth
 def get_note_statistics():
     """Returns database summary stats and storage metrics."""
-    stats = get_stats(current_app.config["UPLOAD_FOLDER"])
+    stats = get_stats(current_app.config["UPLOAD_FOLDER"], user_id=request.user_id)
     return jsonify({"stats": stats}), 200
+
 
 # =========================================================================
 # GLOBAL WORKSPACE FEDERATED RAG & MULTI-DOCUMENT CHAT ENDPOINTS
 # =========================================================================
 
 @notes_bp.route("/api/workspace/chat", methods=["POST"])
+@optional_auth
 def workspace_global_chat():
     """
-    Executes a Global Grounded RAG Query across all notebooks and notes in the workspace.
+    Executes a Global Grounded RAG Query across all notebooks and notes in the user's workspace.
     Returns synthesized answer with multi-document cross-citations.
     """
     from backend.services.rag_service import query_workspace_rag
@@ -425,17 +450,15 @@ def workspace_global_chat():
 
     api_key = (request.headers.get("X-Gemini-Key") or request.form.get("gemini_api_key") or data.get("gemini_api_key") or "").strip()
 
-    # 1. Fetch entire workspace knowledge base
-    workspace_data = get_all_workspace_knowledge()
-    history = get_workspace_chat_messages()
+    workspace_data = get_all_workspace_knowledge(user_id=request.user_id)
+    history = get_workspace_chat_messages(user_id=request.user_id)
 
-    # 2. Save user message to DB
     user_msg = save_workspace_chat_message(
         role="user",
-        content=user_query
+        content=user_query,
+        user_id=request.user_id
     )
 
-    # 3. Execute global workspace RAG query
     rag_result = query_workspace_rag(
         workspace_data=workspace_data,
         user_query=user_query,
@@ -443,12 +466,12 @@ def workspace_global_chat():
         api_key=api_key
     )
 
-    # 4. Save assistant reply with citations
     assistant_msg = save_workspace_chat_message(
         role="assistant",
         content=rag_result["reply"],
         citations=rag_result.get("citations", []),
-        model_used=rag_result.get("model", "gemini-3.6-flash")
+        model_used=rag_result.get("model", "gemini-3.6-flash"),
+        user_id=request.user_id
     )
 
     return jsonify({
@@ -460,17 +483,20 @@ def workspace_global_chat():
         "assistant_message": assistant_msg
     }), 200
 
+
 @notes_bp.route("/api/workspace/chat", methods=["GET"])
+@optional_auth
 def get_workspace_chat_history():
     """Retrieves full global workspace conversation history."""
     from backend.db import get_workspace_chat_messages
-    messages = get_workspace_chat_messages()
+    messages = get_workspace_chat_messages(user_id=request.user_id)
     return jsonify({"messages": messages, "count": len(messages)}), 200
 
+
 @notes_bp.route("/api/workspace/chat", methods=["DELETE"])
+@optional_auth
 def clear_workspace_chat():
     """Clears global workspace conversation history."""
     from backend.db import clear_workspace_chat_messages
-    clear_workspace_chat_messages()
+    clear_workspace_chat_messages(user_id=request.user_id)
     return jsonify({"message": "Workspace chat history cleared."}), 200
-

@@ -296,13 +296,12 @@ export const api = {
    * Surfaces genuine server errors instead of silently masking them.
    */
   async downloadBlob(url, defaultFilename = 'document') {
-    const isVercel = typeof window !== 'undefined' && window.location.hostname.includes('vercel.app');
-    const targetUrl = isVercel 
-      ? (url.startsWith('/') ? url : `/${url}`)
-      : `${API_BASE}${url.startsWith('/') ? url : `/${url}`}`;
+    const normalizedPath = url.startsWith('/') ? url : `/${url}`;
+    const targetUrl = API_BASE ? `${API_BASE}${normalizedPath}` : normalizedPath;
 
+    let token = null;
     try {
-      const token = await getSessionToken();
+      token = await getSessionToken();
       const headers = {
         'Accept': '*/*'
       };
@@ -324,7 +323,9 @@ export const api = {
             if (errText && errText.length < 200) errMsg = errText;
           } catch (_) {}
         }
-        throw new Error(errMsg);
+        const httpErr = new Error(errMsg);
+        httpErr.status = response.status;
+        throw httpErr;
       }
 
       // Extract filename from Content-Disposition header if available
@@ -370,8 +371,8 @@ export const api = {
       return filename;
     } catch (err) {
       console.warn('Blob fetch failed, checking fallback:', err);
-      // If error came from backend with 404/400/500, rethrow so UI displays accurate message
-      if (err.message && (err.message.includes('not found') || err.message.includes('HTTP 4') || err.message.includes('HTTP 5'))) {
+      // Rethrow backend HTTP errors or authenticated failures so we never trigger an unauthenticated <a download> 404
+      if (err.status || token) {
         throw err;
       }
 

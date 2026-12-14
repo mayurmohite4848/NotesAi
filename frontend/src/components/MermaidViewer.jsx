@@ -29,7 +29,11 @@ export default function MermaidViewer({ chartCode }) {
     const renderDiagram = async () => {
       if (!chartCode || !chartCode.trim()) return;
       
-      const cleanChart = chartCode.trim();
+      const cleanChart = chartCode
+        .trim()
+        .replace(/&nbsp;/gi, ' ')
+        .normalize('NFKD')
+        .replace(/[\u0300-\u036f]/g, '');
       const uniqueId = `mermaid-${Math.random().toString(36).substring(2, 9)}`;
 
       try {

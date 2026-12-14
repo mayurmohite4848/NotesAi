@@ -331,7 +331,8 @@ def transcribe_with_gemini(image_path, api_key=None):
         "     ```chart\n"
         "     {\"type\": \"line\", \"title\": \"Prediction Error vs Model Complexity\", \"xLabel\": \"Model Complexity\", \"yLabel\": \"Prediction Error\", \"series\": [{\"name\": \"Training Data\", \"smooth\": true, \"points\": [[1,8],[3,4],[5,1.5],[8,0.5]]}, {\"name\": \"Testing Data\", \"smooth\": true, \"points\": [[1,8.5],[3,4.2],[5,2.5],[8,7.5]]}]}\n"
         "     ```\n"
-        "     For scatter plots (`\"type\": \"scatter\"`), include `\"points\": [[x,y], ...]` or `\"pointLabels\": [{\"x\": 2, \"y\": 8, \"label\": \"Linear Regression\"}]` and optional `\"crosshairs\": {\"x\": 5, \"y\": 5, \"xLabel\": \"x_bar\", \"yLabel\": \"y_bar\"}` or `\"trendLine\": [[x1,y1],[x2,y2]]`.\n"
+        "     IMPORTANT FOR CURVES: For S-curves (Sigmoid, tanh, Log-Loss), ELU, bell curves, U-curves, ROC, or parabolas, ALWAYS provide 7-9 points with `\"smooth\": true` so the true curve shape is drawn (never just 2-3 collinear endpoints).\n"
+        "     For scatter plots (`\"type\": \"scatter\"`), include `\"points\": [[x,y], ...]`, multi-class `\"series\": [{\"name\": \"Class 1\", \"points\": [...]}]`, or `\"pointLabels\": [{\"x\": 2, \"y\": 8, \"label\": \"Linear Regression\"}]`, optional `\"crosshairs\": {\"x\": 5, \"y\": 5, \"xLabel\": \"x_bar\", \"yLabel\": \"y_bar\"}`, and optional `\"trendLine\": [[x1,y1], ...]` (include 5-7 points for curved decision boundaries!).\n"
         "     For boxplots (`\"type\": \"boxplot\"`), include `\"boxes\": [{\"label\": \"X\", \"min\": 10, \"q1\": 25, \"median\": 50, \"q3\": 75, \"max\": 90, \"outliers\": [98, 105]}]`, `\"axisLabel\": \"Value\"`.\n"
         "     For histograms/bars (`\"type\": \"bar\"`), include `\"xLabel\"`, `\"yLabel\"`, `\"labels\": [...]`, `\"values\": [...]`.\n"
         "     For 2D vector/angle geometry (`\"type\": \"vectors\"`), include `\"vectors\": [{\"label\": \"w1\", \"x\": 3, \"y\": 4}, {\"label\": \"w2\", \"x\": 5, \"y\": 0}]`, optional `\"angleLabel\": \"theta\"`.\n"
@@ -345,7 +346,7 @@ def transcribe_with_gemini(image_path, api_key=None):
 
     p_tokens = int(len(prompt.split()) * 1.3) + 258  # 258 image tokens estimate
     now = time.time()
-    deadline = start_time + 35.0
+    deadline = start_time + 55.0
     sdk_unavailable = False
     tried_and_rejected = set()
 
@@ -398,8 +399,9 @@ def transcribe_with_gemini(image_path, api_key=None):
             except Exception as e:
                 err_str = str(e).lower()
                 if "429" in err_str or "rate limit" in err_str or "too_many_requests" in err_str:
-                    _MODEL_RATE_LIMIT_COOLDOWNS[model_name] = time.time() + 7200
-                    print(f"[OCR] Model {model_name} rate limit reached. Auto-cooling down for 2h.")
+                    _MODEL_RATE_LIMIT_COOLDOWNS[model_name] = time.time() + 25
+                    print(f"[OCR] Model {model_name} rate limit reached. Cooling down for 25s.")
+                    time.sleep(1.2)
                 if any(code in err_str for code in ("400", "403", "404", "429", "invalid", "not found")):
                     tried_and_rejected.add(model_name)
                 print(f"[OCR] GenAI Interactions ({model_name}) attempt: {e}")
@@ -481,8 +483,9 @@ def transcribe_with_gemini(image_path, api_key=None):
                 err_body = http_err.read().decode('utf-8', errors='ignore')
                 print(f"[OCR] Interactions REST {model_name} HTTP {http_err.code}: {err_body}")
                 if http_err.code == 429:
-                    _MODEL_RATE_LIMIT_COOLDOWNS[model_name] = time.time() + 7200
-                    print(f"[OCR] Model {model_name} rate limit (429) hit. Auto-cooling down for 2h.")
+                    _MODEL_RATE_LIMIT_COOLDOWNS[model_name] = time.time() + 25
+                    print(f"[OCR] Model {model_name} rate limit (429) hit. Cooling down for 25s.")
+                    time.sleep(1.2)
             except Exception as rest_err:
                 print(f"[OCR] Interactions REST {model_name} error: {rest_err}")
 

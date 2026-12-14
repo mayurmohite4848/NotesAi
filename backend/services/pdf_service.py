@@ -12,7 +12,7 @@ from reportlab.platypus import (
     SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle, PageBreak, HRFlowable, Image as RLImage
 )
 from reportlab.graphics.shapes import (
-    Drawing, Rect, Line, PolyLine, Circle, Polygon, String
+    Drawing, Group, Rect, Line, PolyLine, Circle, Polygon, String
 )
 
 def split_pdf_to_images(pdf_path, output_dir):
@@ -135,19 +135,42 @@ def _sanitize_for_helvetica(text):
     return "".join(ch if (ord(ch) < 256 or ch in winansi_extras) else "" for ch in s)
 
 
+_SUP_OPEN = "\x02SUPOPEN\x03"
+_SUP_CLOSE = "\x02SUPCLOSE\x03"
+_SUB_OPEN = "\x02SUBOPEN\x03"
+_SUB_CLOSE = "\x02SUBCLOSE\x03"
+_BR_TOKEN = "\x02BR\x03"
+
+
 def _latex_to_readable(expr, rich_markup=True):
     """Converts common LaTeX math syntax into clean Helvetica-safe text or ReportLab sub/sup markup."""
     s = str(expr or "").strip()
     if not s:
         return ""
 
+    # Clean escaped underscores and matrix/cases environments first
+    s = s.replace("\\_", "_")
+    s = re.sub(r'\\begin\{(?:cases|aligned|align\*?)\}', '', s)
+    s = re.sub(r'\\end\{(?:cases|aligned|align\*?)\}', '', s)
+    s = re.sub(r'\\begin\{(?:pmatrix|bmatrix|matrix)\}', '[', s)
+    s = re.sub(r'\\end\{(?:pmatrix|bmatrix|matrix)\}', ']', s)
+    s = s.replace("\\\\", "; ").replace("&", " ")
+
     for _ in range(3):
         s = re.sub(r'\\(?:text|mathrm|mathbf|textbf|mathit|operatorname)\{([^{}]*)\}', r'\1', s)
 
+    s = re.sub(r'\\underbrace\{((?:[^{}]|\{[^{}]*\})*)\}_\{([^{}]*)\}', r'\1 (\2)', s)
+    s = re.sub(r'\\binom\{((?:[^{}]|\{[^{}]*\})*)\}\{((?:[^{}]|\{[^{}]*\})*)\}', r'C(\1, \2)', s)
     s = re.sub(r'\\bar\{([^{}]+)\}', r'\1_bar', s)
     s = re.sub(r'\\hat\{([^{}]+)\}', r'\1_hat', s)
     s = re.sub(r'\\vec\{([^{}]+)\}', r'\1', s)
-    s = re.sub(r'\\sqrt\{([^{}]+)\}', r'sqrt(\1)', s)
+
+    def _replace_sqrt(text_in):
+        return re.sub(
+            r'\\sqrt\{((?:[^{}]|\{[^{}]*\})*)\}',
+            lambda m: f"sqrt({m.group(1)})",
+            text_in
+        )
 
     def _replace_frac(text_in):
         return re.sub(
@@ -156,24 +179,29 @@ def _latex_to_readable(expr, rich_markup=True):
             text_in
         )
 
-    for _ in range(3):
+    for _ in range(4):
+        s = _replace_sqrt(s)
         s = _replace_frac(s)
 
     latex_tokens = [
         (r'\\leftrightarrow', '<->'), (r'\\Leftrightarrow', '<=>'),
-        (r'\\rightarrow', '->'), (r'\\leftarrow', '<-'),
+        (r'\\longrightarrow', '->'), (r'\\rightarrow', '->'), (r'\\leftarrow', '<-'),
         (r'\\Rightarrow', '=>'), (r'\\to\b', '->'),
+        (r'\\uparrow', '(up)'), (r'\\downarrow', '(down)'),
+        (r'\\checkmark', '[OK]'), (r'\\dots', '...'), (r'\\cdots', '...'), (r'\\vdots', '...'),
         (r'\\times\b', '×'), (r'\\cdot\b', '·'), (r'\\div\b', '÷'), (r'\\pm\b', '±'),
         (r'\\leq\b', '<='), (r'\\le\b', '<='), (r'\\geq\b', '>='), (r'\\ge\b', '>='),
         (r'\\neq\b', '!='), (r'\\approx\b', '~'), (r'\\sim\b', '~'), (r'\\propto\b', 'propto'),
+        (r'\\equiv\b', '==='), (r'\\mid\b', '|'), (r'\\cap\b', 'intersect'), (r'\\cup\b', 'U'),
         (r'\\infty\b', 'inf'), (r'\\sum\b', 'SUM'), (r'\\prod\b', 'PROD'), (r'\\int\b', 'INT'),
+        (r'\\partial\b', 'd'), (r'\\varepsilon\b', 'epsilon'),
         (r'\\alpha\b', 'alpha'), (r'\\beta\b', 'beta'), (r'\\gamma\b', 'gamma'),
         (r'\\delta\b', 'delta'), (r'\\epsilon\b', 'epsilon'), (r'\\theta\b', 'theta'),
         (r'\\lambda\b', 'lambda'), (r'\\mu\b', 'mu'), (r'\\pi\b', 'pi'),
         (r'\\rho\b', 'rho'), (r'\\sigma\b', 'sigma'), (r'\\Sigma\b', 'Sigma'),
-        (r'\\Delta\b', 'Delta'), (r'\\chi\b', 'chi'), (r'\\omega\b', 'omega'),
+        (r'\\Delta\b', 'Delta'), (r'\\Phi\b', 'Phi'), (r'\\chi\b', 'chi'), (r'\\omega\b', 'omega'),
         (r'\\left\s*', ''), (r'\\right\s*', ''),
-        (r'\\quad', '  '), (r'\\,', ' '), (r'\\;', ' '), (r'\\!', ''),
+        (r'\\qquad', '  '), (r'\\quad', '  '), (r'\\,', ' '), (r'\\;', ' '), (r'\\!', ''),
         (r'\\\{', '{'), (r'\\\}', '}'), (r'\\%', '%'),
     ]
     for pat, rep in latex_tokens:
@@ -181,11 +209,24 @@ def _latex_to_readable(expr, rich_markup=True):
 
     s = re.sub(r'\\([A-Za-z]+)', r'\1', s)
 
+    # Also clean bare LaTeX command words that lost their backslash
+    bare_words = {
+        r'\blongrightarrow\b': '->',
+        r'\buparrow\b': '(up)',
+        r'\bdownarrow\b': '(down)',
+        r'\bcheckmark\b': '[OK]',
+        r'\bvdots\b': '...',
+        r'\bdots\b': '...',
+        r'\bvarepsilon\b': 'epsilon',
+    }
+    for pat, rep in bare_words.items():
+        s = re.sub(pat, rep, s)
+
     if rich_markup:
-        s = re.sub(r'\^\{([^{}]+)\}', r'@@SUP_OPEN@@\1@@SUP_CLOSE@@', s)
-        s = re.sub(r'\^([A-Za-z0-9\*]+)', r'@@SUP_OPEN@@\1@@SUP_CLOSE@@', s)
-        s = re.sub(r'_\{([^{}]+)\}', r'@@SUB_OPEN@@\1@@SUB_CLOSE@@', s)
-        s = re.sub(r'_(?!bar\b|hat\b)([A-Za-z0-9]+)', r'@@SUB_OPEN@@\1@@SUB_CLOSE@@', s)
+        s = re.sub(r'\^\{([^{}]+)\}', lambda m: f"{_SUP_OPEN}{m.group(1)}{_SUP_CLOSE}", s)
+        s = re.sub(r'\^([A-Za-z0-9\*]+)', lambda m: f"{_SUP_OPEN}{m.group(1)}{_SUP_CLOSE}", s)
+        s = re.sub(r'_\{([^{}]+)\}', lambda m: f"{_SUB_OPEN}{m.group(1)}{_SUB_CLOSE}", s)
+        s = re.sub(r'_(?!bar\b|hat\b)([A-Za-z0-9]+)', lambda m: f"{_SUB_OPEN}{m.group(1)}{_SUB_CLOSE}", s)
     else:
         s = re.sub(r'\^\{([^{}]+)\}', r'^\1', s)
         s = re.sub(r'_\{([^{}]+)\}', r'_\1', s)
@@ -196,35 +237,55 @@ def _latex_to_readable(expr, rich_markup=True):
 def _format_pdf_text(text, allow_markdown=True):
     """Escapes XML special chars for ReportLab and converts inline math, code, bold, and italic safely."""
     raw = _sanitize_for_helvetica(str(text or ""))
-    if not allow_markdown:
-        return xml_escape(raw)
+    # Preserve explicit <br> breaks from markdown table cells
+    raw = re.sub(r'<br\s*/?>', _BR_TOKEN, raw, flags=re.IGNORECASE)
 
     def _inline_math_repl(match):
         return _latex_to_readable(match.group(1), rich_markup=True)
 
     processed = re.sub(r'(?<!\$)\$([^$\n]+?)\$(?!\$)', _inline_math_repl, raw)
 
+    # Clean bare LaTeX words left in prose outside $...$
+    for pat, rep in (
+        (r'\blongrightarrow\b', '->'),
+        (r'\buparrow\b', '(up)'),
+        (r'\bdownarrow\b', '(down)'),
+        (r'\bcheckmark\b', '[OK]'),
+        (r'\bvdots\b', '...'),
+        (r'\bdots\b', '...'),
+    ):
+        processed = re.sub(pat, rep, processed)
+
+    if not allow_markdown:
+        safe = xml_escape(processed)
+        return (
+            safe.replace(_SUP_OPEN, "<sup>").replace(_SUP_CLOSE, "</sup>")
+                .replace(_SUB_OPEN, "<sub>").replace(_SUB_CLOSE, "</sub>")
+                .replace(_BR_TOKEN, "<br/>")
+        )
+
     code_spans = []
     def _code_repl(match):
         idx = len(code_spans)
         code_spans.append(match.group(1))
-        return f"@@CODE_{idx}@@"
+        return f"\x02CODE{idx}\x03"
 
     processed = re.sub(r'`([^`\n]+?)`', _code_repl, processed)
 
     safe = xml_escape(processed)
     safe = (
-        safe.replace("@@SUP_OPEN@@", "<sup>")
-            .replace("@@SUP_CLOSE@@", "</sup>")
-            .replace("@@SUB_OPEN@@", "<sub>")
-            .replace("@@SUB_CLOSE@@", "</sub>")
+        safe.replace(_SUP_OPEN, "<sup>")
+            .replace(_SUP_CLOSE, "</sup>")
+            .replace(_SUB_OPEN, "<sub>")
+            .replace(_SUB_CLOSE, "</sub>")
+            .replace(_BR_TOKEN, "<br/>")
     )
 
     safe = re.sub(r'\*\*(.+?)\*\*', r'<b>\1</b>', safe)
     safe = re.sub(r'(?<!\*)\*(?!\*)(.+?)(?<!\*)\*(?!\*)', r'<i>\1</i>', safe)
 
     for idx, code_txt in enumerate(code_spans):
-        safe = safe.replace(f"@@CODE_{idx}@@", f'<font name="Courier" size="9">{xml_escape(code_txt)}</font>')
+        safe = safe.replace(f"\x02CODE{idx}\x03", f'<font name="Courier" size="9">{xml_escape(code_txt)}</font>')
 
     return safe
 
@@ -277,7 +338,7 @@ def _render_chart_to_drawing(chart_raw, width=480, height=210):
     if title:
         d.add(String(14, height - 20, title[:75], fontName="Helvetica-Bold", fontSize=10, fillColor=colors.HexColor("#0f172a")))
 
-    pad_left, pad_right, pad_bottom, pad_top = 52, 24, 34, (34 if title else 18)
+    pad_left, pad_right, pad_bottom, pad_top = 58, 24, 34, (34 if title else 18)
     plot_w = max(80, width - pad_left - pad_right)
     plot_h = max(60, height - pad_bottom - pad_top)
     palette = ["#4f46e5", "#0891b2", "#e11d48", "#059669", "#d97706", "#7c3aed"]
@@ -297,9 +358,14 @@ def _render_chart_to_drawing(chart_raw, width=480, height=210):
         d.add(Line(pad_left, pad_bottom, pad_left + plot_w, pad_bottom, strokeColor=colors.HexColor("#475569"), strokeWidth=1.0))
         d.add(Line(pad_left, pad_bottom, pad_left, pad_bottom + plot_h, strokeColor=colors.HexColor("#475569"), strokeWidth=1.0))
         if x_label:
-            d.add(String(pad_left + plot_w / 2.0, 8, x_label[:45], fontName="Helvetica-Bold", fontSize=8, fillColor=colors.HexColor("#334155"), textAnchor="middle"))
+            d.add(String(pad_left + plot_w / 2.0, 8, x_label[:48], fontName="Helvetica-Bold", fontSize=8, fillColor=colors.HexColor("#334155"), textAnchor="middle"))
         if y_label:
-            d.add(String(12, pad_bottom + plot_h / 2.0, y_label[:22], fontName="Helvetica-Bold", fontSize=8, fillColor=colors.HexColor("#334155")))
+            # Rotate Y-axis label 90 deg counter-clockwise so it never overlaps tick labels
+            g = Group(
+                String(0, 0, y_label[:34], fontName="Helvetica-Bold", fontSize=8, fillColor=colors.HexColor("#334155"), textAnchor="middle"),
+                transform=(0, 1, -1, 0, 14, pad_bottom + plot_h / 2.0)
+            )
+            d.add(g)
 
     if chart_type in ("line", "curve"):
         series = spec.get("series") or []
@@ -341,14 +407,27 @@ def _render_chart_to_drawing(chart_raw, width=480, height=210):
 
     if chart_type == "scatter":
         pts = [[float(p[0]), float(p[1])] for p in (spec.get("points") or []) if isinstance(p, (list, tuple)) and len(p) >= 2]
+        series_list = spec.get("series") or []
         pt_labels = spec.get("pointLabels") or []
+        tl = spec.get("trendLine")
+
+        all_pts = list(pts)
+        for s in series_list:
+            for p in (s.get("points") or []):
+                if isinstance(p, (list, tuple)) and len(p) >= 2:
+                    all_pts.append([float(p[0]), float(p[1])])
         for pl in pt_labels:
             if isinstance(pl, dict) and "x" in pl and "y" in pl:
-                pts.append([float(pl["x"]), float(pl["y"])])
-        if not pts:
+                all_pts.append([float(pl["x"]), float(pl["y"])])
+        if isinstance(tl, list):
+            for p in tl:
+                if isinstance(p, (list, tuple)) and len(p) >= 2:
+                    all_pts.append([float(p[0]), float(p[1])])
+        if not all_pts:
             return None
-        xs = [p[0] for p in pts]
-        ys = [p[1] for p in pts]
+
+        xs = [p[0] for p in all_pts]
+        ys = [p[1] for p in all_pts]
         xmin, xmax = min(xs), max(xs)
         ymin, ymax = min(ys), max(ys)
         x_pad = (xmax - xmin) * 0.15 or 1.0
@@ -369,11 +448,38 @@ def _render_chart_to_drawing(chart_raw, width=480, height=210):
             if ch.get("yLabel"):
                 d.add(String(pad_left + 4, cy + 4, _sanitize_for_helvetica(ch["yLabel"]), fontName="Helvetica-Bold", fontSize=7.5, fillColor=colors.HexColor("#475569")))
 
-        tl = spec.get("trendLine")
         if isinstance(tl, list) and len(tl) >= 2:
-            d.add(Line(_tx(float(tl[0][0])), _ty(float(tl[0][1])), _tx(float(tl[1][0])), _ty(float(tl[1][1])), strokeColor=colors.HexColor("#e11d48"), strokeWidth=1.5))
+            tl_pts = [[float(p[0]), float(p[1])] for p in tl if isinstance(p, (list, tuple)) and len(p) >= 2]
+            if len(tl_pts) >= 3 and spec.get("smoothTrend", True):
+                tl_pts = _catmull_rom_spline(tl_pts, segments=8)
+            if len(tl_pts) >= 2:
+                flat_tl = []
+                for px, py in tl_pts:
+                    flat_tl.extend([_tx(px), _ty(py)])
+                d.add(PolyLine(flat_tl, strokeColor=colors.HexColor("#e11d48"), strokeWidth=1.7))
 
-        for px, py in (spec.get("points") or []):
+        for s_idx, s in enumerate(series_list):
+            s_pts = [[float(p[0]), float(p[1])] for p in (s.get("points") or []) if isinstance(p, (list, tuple)) and len(p) >= 2]
+            if not s_pts:
+                continue
+            col = colors.HexColor(palette[s_idx % len(palette)])
+            s_name = _sanitize_for_helvetica(s.get("name") or "")
+            is_line_series = ("line" in s_name.lower() or "boundary" in s_name.lower()) and len(s_pts) >= 2
+            if is_line_series:
+                flat = []
+                for px, py in s_pts:
+                    flat.extend([_tx(px), _ty(py)])
+                d.add(PolyLine(flat, strokeColor=colors.HexColor("#e11d48"), strokeWidth=1.7))
+            else:
+                for px, py in s_pts:
+                    d.add(Circle(_tx(px), _ty(py), 3.2, fillColor=col, strokeColor=colors.white, strokeWidth=0.6))
+            if s_name:
+                lx = pad_left + plot_w - 125
+                ly = pad_bottom + plot_h - 10 - (s_idx * 12)
+                d.add(Circle(lx + 4, ly + 3, 3, fillColor=col, strokeColor=colors.white, strokeWidth=0.5))
+                d.add(String(lx + 12, ly, s_name[:22], fontName="Helvetica", fontSize=7.5, fillColor=colors.HexColor("#1e293b")))
+
+        for px, py in pts:
             d.add(Circle(_tx(float(px)), _ty(float(py)), 3, fillColor=colors.HexColor("#4f46e5"), strokeColor=colors.white, strokeWidth=0.6))
         for pl in pt_labels:
             if isinstance(pl, dict) and "x" in pl and "y" in pl:
@@ -467,18 +573,50 @@ def _render_chart_to_drawing(chart_raw, width=480, height=210):
 
 
 def _render_mermaid_summary_box(mermaid_code, body_style):
-    """Formats a Mermaid diagram cleanly as a readable structured box so raw syntax/CSS doesn't leak."""
-    clean_lines = []
+    """Formats a Mermaid diagram cleanly by resolving node IDs to their labels and stripping CSS/directives."""
+    node_labels = {}
+    node_patterns = [
+        (r'([A-Za-z0-9_]+)\[\("([^"]+)"\)\]', True),
+        (r'([A-Za-z0-9_]+)\[\(([^)]+)\)\]', True),
+        (r'([A-Za-z0-9_]+)\(\[([^\]]+)\]\)', True),
+        (r'([A-Za-z0-9_]+)\[\[([^\]]+)\]\]', True),
+        (r'([A-Za-z0-9_]+)\{\{([^}]+)\}\}', True),
+        (r'([A-Za-z0-9_]+)\["([^"]+)"\]', True),
+        (r'([A-Za-z0-9_]+)\[([^\]]+)\]', True),
+        (r'([A-Za-z0-9_]+)\(\(([^)]+)\)\)', False),
+        (r'([A-Za-z0-9_]+)\(([^)]+)\)', True),
+        (r'([A-Za-z0-9_]+)\{([^}]+)\}', True),
+    ]
+
+    filtered_lines = []
     for raw_line in mermaid_code.splitlines():
         line = _sanitize_for_helvetica(raw_line).strip()
-        if not line or line.lower().startswith(("graph ", "flowchart ", "style ", "classdef ", "linkstyle ", "%%", "subgraph ", "end")):
+        line = re.sub(r'<br\s*/?>', ', ', line, flags=re.IGNORECASE)
+        if not line or line.lower().startswith((
+            "graph ", "flowchart ", "direction ", "style ", "classdef ", "linkstyle ", "%%", "subgraph ", "end"
+        )):
             continue
-        line = re.sub(r'([A-Za-z0-9_]+)\["([^"]+)"\]', r'\2', line)
-        line = re.sub(r'([A-Za-z0-9_]+)\[([^\]]+)\]', r'\2', line)
-        line = re.sub(r'([A-Za-z0-9_]+)\(\(([^)]+)\)\)', r'(\2)', line)
-        line = re.sub(r'([A-Za-z0-9_]+)\(([^)]+)\)', r'\2', line)
+        for pat, _ in node_patterns:
+            for m in re.finditer(pat, line):
+                nid = m.group(1).strip()
+                lbl = m.group(2).strip().strip('"')
+                if lbl and nid not in node_labels:
+                    node_labels[nid] = lbl
+        filtered_lines.append(line)
+
+    clean_lines = []
+    sorted_nids = sorted(node_labels.keys(), key=len, reverse=True)
+    nid_regex = re.compile(r'\b(' + '|'.join(re.escape(n) for n in sorted_nids) + r')\b') if sorted_nids else None
+    for line in filtered_lines:
+        for pat, _ in node_patterns:
+            line = re.sub(pat, lambda m: (m.group(2).strip().strip('"') or m.group(1)), line)
         line = re.sub(r'--+\|([^|]+)\|-->', r' --[\1]--> ', line)
         line = line.replace("-->", " -> ").replace("---", " -- ")
+        # Resolve bare node IDs on edge lines (e.g. "A -> Sample 2") in one pass
+        if nid_regex and ("->" in line or "--" in line):
+            line = nid_regex.sub(lambda m: node_labels[m.group(0)], line)
+        elif not line.strip() or line.strip() in ("()", "( )", "[]"):
+            continue
         clean_lines.append(line.strip())
 
     body = "<br/>".join(xml_escape(l) for l in clean_lines) if clean_lines else xml_escape(_sanitize_for_helvetica(mermaid_code))
@@ -514,8 +652,8 @@ def _latex_to_paragraph(raw_math, math_style):
     try:
         rich = xml_escape(_latex_to_readable(flat, rich_markup=True))
         rich = (
-            rich.replace("@@SUP_OPEN@@", "<sup>").replace("@@SUP_CLOSE@@", "</sup>")
-                .replace("@@SUB_OPEN@@", "<sub>").replace("@@SUB_CLOSE@@", "</sub>")
+            rich.replace(_SUP_OPEN, "<sup>").replace(_SUP_CLOSE, "</sup>")
+                .replace(_SUB_OPEN, "<sub>").replace(_SUB_CLOSE, "</sub>")
         )
         return Paragraph(rich, math_style)
     except Exception:
@@ -649,7 +787,7 @@ def _render_markdown_content(content_text, story, body_style):
 
             num_match = re.match(r'^(\d+)\.\s+(.*)', line_clean)
             if num_match:
-                story.append(_safe_paragraph(f"<b>{num_match.group(1)}.</b> {num_match.group(2).strip()}", bullet_style))
+                story.append(_safe_paragraph(f"**{num_match.group(1)}.** {num_match.group(2).strip()}", bullet_style))
                 i += 1
                 continue
 

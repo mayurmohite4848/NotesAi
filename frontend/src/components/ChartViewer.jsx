@@ -151,8 +151,15 @@ export default function ChartViewer({ chartCode }) {
 
     if (chartType === 'scatter') {
       const pts = (spec.points || []).filter((p) => Array.isArray(p) && p.length >= 2).map((p) => [Number(p[0]), Number(p[1])]);
+      const seriesList = Array.isArray(spec.series) ? spec.series : [];
       const labeled = Array.isArray(spec.pointLabels) ? spec.pointLabels : [];
-      const all = [...pts, ...labeled.filter((l) => l && l.x != null && l.y != null).map((l) => [Number(l.x), Number(l.y)])];
+      const tl = spec.trendLine;
+      const all = [
+        ...pts,
+        ...seriesList.flatMap((s) => (s.points || []).filter((p) => Array.isArray(p) && p.length >= 2).map((p) => [Number(p[0]), Number(p[1])])),
+        ...labeled.filter((l) => l && l.x != null && l.y != null).map((l) => [Number(l.x), Number(l.y)]),
+        ...(Array.isArray(tl) ? tl.filter((p) => Array.isArray(p) && p.length >= 2).map((p) => [Number(p[0]), Number(p[1])]) : [])
+      ];
       if (!all.length) return null;
 
       const xs = all.map((p) => p[0]);
@@ -168,7 +175,12 @@ export default function ChartViewer({ chartCode }) {
       const mapY = (y) => padT + plotH - ((y - ymin) / (ymax - ymin)) * plotH;
 
       const ch = spec.crosshairs;
-      const tl = spec.trendLine;
+      const tlPts = Array.isArray(tl) ? tl.filter((p) => Array.isArray(p) && p.length >= 2).map((p) => [Number(p[0]), Number(p[1])]) : [];
+      const tlPath = tlPts.length >= 2
+        ? (tlPts.length >= 3 && spec.smoothTrend !== false
+            ? catmullRomPath(tlPts, mapX, mapY)
+            : tlPts.map((p, i) => `${i === 0 ? 'M' : 'L'} ${mapX(p[0]).toFixed(2)} ${mapY(p[1]).toFixed(2)}`).join(' '))
+        : '';
 
       return (
         <>
@@ -184,13 +196,37 @@ export default function ChartViewer({ chartCode }) {
             </g>
           )}
 
-          {Array.isArray(tl) && tl.length >= 2 && (
-            <line
-              x1={mapX(Number(tl[0][0]))} y1={mapY(Number(tl[0][1]))}
-              x2={mapX(Number(tl[1][0]))} y2={mapY(Number(tl[1][1]))}
-              stroke="#f472b6" strokeWidth="2"
-            />
+          {tlPath && (
+            <path d={tlPath} fill="none" stroke="#f472b6" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" />
           )}
+
+          {seriesList.map((s, sIdx) => {
+            const sPts = (s.points || []).filter((p) => Array.isArray(p) && p.length >= 2).map((p) => [Number(p[0]), Number(p[1])]);
+            if (!sPts.length) return null;
+            const color = PALETTE[sIdx % PALETTE.length];
+            const sName = String(s.name || '');
+            const isLineSeries = (sName.toLowerCase().includes('line') || sName.toLowerCase().includes('boundary')) && sPts.length >= 2;
+            return (
+              <g key={`sc-s-${sIdx}`}>
+                {isLineSeries ? (
+                  <path
+                    d={sPts.map((p, i) => `${i === 0 ? 'M' : 'L'} ${mapX(p[0]).toFixed(2)} ${mapY(p[1]).toFixed(2)}`).join(' ')}
+                    fill="none" stroke="#f472b6" strokeWidth="2.2"
+                  />
+                ) : (
+                  sPts.map((p, pIdx) => (
+                    <circle key={pIdx} cx={mapX(p[0])} cy={mapY(p[1])} r="4" fill={color} stroke="#040711" strokeWidth="1" />
+                  ))
+                )}
+                {sName && (
+                  <g transform={`translate(${padL + plotW - 140}, ${padT + 12 + sIdx * 16})`}>
+                    <circle cx="6" cy="0" r="3.5" fill={color} />
+                    <text x="16" y="4" fill="#cbd5e1" fontSize="11">{sName}</text>
+                  </g>
+                )}
+              </g>
+            );
+          })}
 
           {pts.map((p, idx) => (
             <circle key={`pt-${idx}`} cx={mapX(p[0])} cy={mapY(p[1])} r="4" fill="#818cf8" stroke="#040711" strokeWidth="1" />

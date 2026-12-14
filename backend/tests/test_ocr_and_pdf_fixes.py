@@ -114,11 +114,15 @@ class TestOcrAndPdfFixes(unittest.TestCase):
             },
             {
                 "type": "scatter",
-                "title": "Interpretability vs Accuracy",
+                "title": "Hyperplane & Curved Boundary",
                 "xLabel": "Accuracy",
                 "yLabel": "Interpretability",
                 "crosshairs": {"x": 5, "y": 5, "xLabel": "x_bar", "yLabel": "y_bar"},
-                "trendLine": [[1, 9], [9, 2]],
+                "trendLine": [[1, 9], [3, 6], [5, 5], [7, 3], [9, 2]],
+                "series": [
+                    {"name": "Class 1", "points": [[1, 8], [2, 7]]},
+                    {"name": "Class 2", "points": [[7, 2], [8, 1]]},
+                ],
                 "pointLabels": [{"x": 2, "y": 8, "label": "Linear Regression"}, {"x": 8, "y": 2, "label": "Deep NN"}],
             },
             {
@@ -135,27 +139,32 @@ class TestOcrAndPdfFixes(unittest.TestCase):
             self.assertIsNotNone(drawing, f"Failed drawing for chart type {spec['type']}")
 
     def test_notebook_pdf_handles_br_tables_math_charts_and_bullets(self):
-        page_content = """# Chi-Square & Plots
+        page_content = """# Chi-Square & $R^2$ Plots
 
-- **Key Insight:** Verified totals match $50 + 250 = 300$ and $10^9$ with P < 0.05 & <br> tag.
+1. First numbered item
+2. Second numbered item
+
+- **Key Insight:** Verified totals match $x_i^2$, $x_{bar}$, and $\\pm \\frac{\\sqrt{6}}{\\sqrt{n_i + n_{i+1}}}$ with P < 0.05 & $10^9$.
 
 ---
 
-| Science | Chess | Not Chess | Sum |
-| --- | --- | --- | --- |
-| Science | 250 | 200 | 450 |
-| No science | 50 | 1000 | 1050 |
-| Sum | 300 | 1200 | 1500 |
+| Hypothesis | H_0 True | H_0 False |
+| --- | --- | --- |
+| Reject $H_0$ | Type I error<br>Prob = $\\alpha$ | Correct<br>Prob = $1 - \\beta$ |
 
 $$\\text{Precision} = \\frac{TP}{TP + FP}$$
 
+$$\\begin{cases} 0 & \\text{if invalid} \\\\ \\text{dist} & \\text{if valid} \\end{cases}$$
+
 ```chart
-{"type": "line", "title": "Bias vs Variance", "xLabel": "Complexity", "yLabel": "Error", "series": [{"name": "Bias", "smooth": true, "points": [[1,9],[5,3],[9,1]]}, {"name": "Variance", "smooth": true, "points": [[1,1],[5,3],[9,9]]}]}
+{"type": "scatter", "title": "Non-linear vs Zero Correlation", "xLabel": "X", "yLabel": "Y", "series": [{"name": "Class A", "points": [[1,5],[2,2],[3,1]]}, {"name": "Class B", "points": [[6,4],[7,1],[8,2]]}], "trendLine": [[1,4],[4,3],[8,2]]}
 ```
 
 ```mermaid
 flowchart TD
-    A[Input &nbsp; Data] --> B[Hidden Layer]
+    direction LR
+    A[(Data)] --> B[(Sample 1)] --> M1[Model 1]
+    A --> C[(Sample 2)] --> M2[Model 2]
     style A fill:#f9f
 ```
 """
@@ -174,10 +183,17 @@ flowchart TD
 
         self.assertIn("Key Insight:", extracted)
         self.assertNotIn("Key Insight:**", extracted)
-        self.assertIn("1050", extracted)
+        self.assertNotIn("SUPOPEN", extracted)
+        self.assertNotIn("SUBOPEN", extracted)
+        self.assertNotIn("<b>1.</b>", extracted)
+        self.assertNotIn("<br>", extracted)
+        self.assertNotIn("begin{cases}", extracted)
+        self.assertNotIn("frac{", extracted)
         self.assertIn("TP + FP", extracted)
-        self.assertIn("Bias vs Variance", extracted)
+        self.assertIn("Non-linear vs Zero Correlation", extracted)
         self.assertIn("[Diagram]", extracted)
+        self.assertIn("Data -> Sample 2 -> Model 2", extracted)
+        self.assertNotIn("direction LR", extracted)
         self.assertNotIn("style A", extracted)
         self.assertNotIn("```chart", extracted)
         self.assertNotIn("&nbsp;", extracted)

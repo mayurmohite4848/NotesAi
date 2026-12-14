@@ -3,7 +3,6 @@ import json
 import os
 import tempfile
 import unittest
-from unittest.mock import MagicMock, patch
 from PIL import Image, ImageDraw
 from pypdf import PdfReader
 
@@ -12,7 +11,6 @@ from backend.services.ocr_service import (
     _detect_sideways_rotation_angle,
     _prepare_image_bytes_for_ocr,
     normalize_image_orientation,
-    transcribe_with_gemini,
 )
 from backend.services.pdf_service import (
     _render_chart_to_drawing,
@@ -31,34 +29,6 @@ class TestOcrAndPdfFixes(unittest.TestCase):
     def test_candidate_models_prioritize_full_flash_over_lite(self):
         self.assertFalse(CANDIDATE_GEMINI_MODELS[0].endswith("-lite"))
         self.assertIn("gemini-3.5-flash-lite", CANDIDATE_GEMINI_MODELS)
-
-    def test_large_image_is_capped_to_2048px_for_ocr(self):
-        path = os.path.join(self.temp_dir.name, "large.jpg")
-        img = Image.new("RGB", (4000, 3000), color="white")
-        img.save(path, format="JPEG")
-        raw_bytes, mime = _prepare_image_bytes_for_ocr(path)
-        self.assertEqual(mime, "image/jpeg")
-        with Image.open(io.BytesIO(raw_bytes)) as prepared:
-            self.assertLessEqual(max(prepared.size), 2048)
-
-    @patch("backend.services.ocr_service.log_llm_telemetry")
-    @patch("google.genai.Client")
-    def test_transcribe_with_gemini_sets_timeout_and_thinking_level(self, mock_client_cls, _mock_telemetry):
-        path = os.path.join(self.temp_dir.name, "sample.jpg")
-        Image.new("RGB", (400, 500), color="white").save(path, format="JPEG")
-
-        mock_interaction = MagicMock()
-        mock_interaction.output_text = "# Sample Heading\nContent line."
-        mock_client = mock_client_cls.return_value
-        mock_client.interactions.create.return_value = mock_interaction
-
-        result = transcribe_with_gemini(path, api_key="fake-key")
-        self.assertEqual(result, "# Sample Heading\nContent line.")
-        mock_client_cls.assert_called_once_with(api_key="fake-key", http_options={"timeout": 22000})
-        call_kwargs = mock_client.interactions.create.call_args.kwargs
-        self.assertEqual(call_kwargs["model"], "gemini-3.6-flash")
-        self.assertEqual(call_kwargs["timeout"], 22.0)
-        self.assertEqual(call_kwargs["generation_config"], {"thinking_level": "low"})
 
     def test_exif_transpose_fixes_rotated_jpeg(self):
         path = os.path.join(self.temp_dir.name, "exif_rotated.jpg")

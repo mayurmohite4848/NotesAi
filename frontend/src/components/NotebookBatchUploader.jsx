@@ -30,6 +30,7 @@ export default function NotebookBatchUploader({ onNotebookCreated, onClose, show
   const [description, setDescription] = useState('');
   const [coverColor, setCoverColor] = useState('#6366f1');
   const [uploading, setUploading] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState('');
   const [dragActive, setDragActive] = useState(false);
 
   const fileInputRef = useRef(null);
@@ -108,22 +109,52 @@ export default function NotebookBatchUploader({ onNotebookCreated, onClose, show
     }
 
     setUploading(true);
+    setUploadProgress('');
+    let createdNotebook = null;
     try {
       const rawFiles = selectedFiles.map(f => f.file);
-      const res = await api.uploadNotebookBatch(rawFiles, {
-        title: title.trim(),
-        description: description.trim(),
-        subject_tag: subjectTag.trim() || 'General',
-        cover_color: coverColor
-      });
+      const isSinglePdf = rawFiles.length === 1 && rawFiles[0].name.toLowerCase().endsWith('.pdf');
 
-      showToast(`Notebook "${res.notebook.title}" created with ${res.notebook.pages?.length || selectedFiles.length} page(s)!`, 'success');
-      if (onNotebookCreated) onNotebookCreated(res.notebook);
+      if (isSinglePdf || rawFiles.length === 1) {
+        setUploadProgress(`1/${rawFiles.length}`);
+        const res = await api.uploadNotebookBatch(rawFiles, {
+          title: title.trim(),
+          description: description.trim(),
+          subject_tag: subjectTag.trim() || 'General',
+          cover_color: coverColor
+        });
+        createdNotebook = res.notebook;
+      } else {
+        // Upload 1 page per request to stay well within server timeouts while preserving page order
+        setUploadProgress(`1/${rawFiles.length}`);
+        const firstRes = await api.uploadNotebookBatch([rawFiles[0]], {
+          title: title.trim(),
+          description: description.trim(),
+          subject_tag: subjectTag.trim() || 'General',
+          cover_color: coverColor
+        });
+        createdNotebook = firstRes.notebook;
+
+        for (let i = 1; i < rawFiles.length; i += 1) {
+          setUploadProgress(`${i + 1}/${rawFiles.length}`);
+          const nextRes = await api.addNotebookPages(createdNotebook.id, [rawFiles[i]]);
+          if (nextRes.notebook) {
+            createdNotebook = nextRes.notebook;
+          }
+        }
+      }
+
+      showToast(`Notebook "${createdNotebook.title}" created with ${createdNotebook.pages?.length || rawFiles.length} page(s)!`, 'success');
+      if (onNotebookCreated) onNotebookCreated(createdNotebook);
       onClose();
     } catch (err) {
+      if (createdNotebook && onNotebookCreated) {
+        onNotebookCreated(createdNotebook);
+      }
       showToast(err.message || 'Failed to create multi-page notebook.', 'error');
     } finally {
       setUploading(false);
+      setUploadProgress('');
     }
   };
 
@@ -407,7 +438,11 @@ export default function NotebookBatchUploader({ onNotebookCreated, onClose, show
               {uploading ? (
                 <>
                   <Loader2 size={16} className="animate-spin" />
-                  <span>Transcribing Notebook Pages ({selectedFiles.length} pages)...</span>
+                  <span>
+                    {uploadProgress
+                      ? `Transcribing Page ${uploadProgress}...`
+                      : `Transcribing Notebook Pages (${selectedFiles.length} pages)...`}
+                  </span>
                 </>
               ) : (
                 <>

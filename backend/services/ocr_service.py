@@ -171,12 +171,13 @@ except ImportError:
     from db import log_llm_telemetry
 
 CANDIDATE_GEMINI_MODELS = [
-    "gemini-2.5-flash",
-    "gemini-3.5-flash",
     "gemini-3.6-flash",
-    "gemini-2.0-flash",
-    "gemini-3.5-flash-lite"
+    "gemini-3.5-flash-lite",
+    "gemini-3.5-flash",
+    "gemini-2.5-flash"
 ]
+
+_MAX_OCR_EDGE_PX = 2048
 
 # In-memory circuit breaker: caches rate-limited models so subsequent pages skip them instantly
 _MODEL_RATE_LIMIT_COOLDOWNS = {}
@@ -239,11 +240,13 @@ def normalize_image_orientation(image_path, save_back=True):
                     changed = True
 
             if save_back and changed:
+                if max(upright.size) > _MAX_OCR_EDGE_PX:
+                    upright.thumbnail((_MAX_OCR_EDGE_PX, _MAX_OCR_EDGE_PX), Image.Resampling.LANCZOS)
                 ext = os.path.splitext(image_path)[1].lower()
                 if ext in (".jpg", ".jpeg"):
                     if upright.mode not in ("RGB", "L"):
                         upright = upright.convert("RGB")
-                    upright.save(image_path, format="JPEG", quality=95)
+                    upright.save(image_path, format="JPEG", quality=85, optimize=True)
                 else:
                     upright.save(image_path)
             return changed
@@ -254,8 +257,8 @@ def normalize_image_orientation(image_path, save_back=True):
 
 def _prepare_image_bytes_for_ocr(image_path):
     """
-    Loads an image as upright bytes ready for multi-modal Gemini Vision OCR.
-    Normalizes EXIF/sideways orientation in-memory and preserves crisp resolution.
+    Loads an image as upright, size-bounded bytes ready for multi-modal Gemini Vision OCR.
+    Normalizes EXIF/sideways orientation in-memory and caps long edge to 2048px for fast upload.
     """
     ext = os.path.splitext(image_path)[1].lower().replace('.', '')
     default_mime = "image/jpeg" if ext in ("jpg", "jpeg") else (f"image/{ext}" if ext else "image/jpeg")
@@ -275,6 +278,10 @@ def _prepare_image_bytes_for_ocr(image_path):
                     upright = upright.transpose(Image.Transpose.ROTATE_90)
                     changed = True
 
+            if max(upright.size) > _MAX_OCR_EDGE_PX:
+                upright.thumbnail((_MAX_OCR_EDGE_PX, _MAX_OCR_EDGE_PX), Image.Resampling.LANCZOS)
+                changed = True
+
             if not changed:
                 with open(image_path, "rb") as f:
                     return f.read(), default_mime
@@ -283,7 +290,7 @@ def _prepare_image_bytes_for_ocr(image_path):
             fmt = "PNG" if ext == "png" else "JPEG"
             if fmt == "JPEG" and upright.mode not in ("RGB", "L"):
                 upright = upright.convert("RGB")
-            save_kwargs = {"quality": 95} if fmt == "JPEG" else {}
+            save_kwargs = {"quality": 85, "optimize": True} if fmt == "JPEG" else {}
             upright.save(buf, format=fmt, **save_kwargs)
             return buf.getvalue(), ("image/png" if fmt == "PNG" else "image/jpeg")
     except Exception:
@@ -338,89 +345,55 @@ def transcribe_with_gemini(image_path, api_key=None):
 
     p_tokens = int(len(prompt.split()) * 1.3) + 258  # 258 image tokens estimate
     now = time.time()
+    deadline = start_time + 45.0
+    sdk_unavailable = False
+    tried_and_rejected = set()
+
+    def _gen_config_for(model_name):
+        if model_name == "gemini-3.5-flash-lite":
+            return {"thinking_level": "minimal"}
+        if model_name.startswith("gemini-3.") or model_name.startswith("gemini-4"):
+            return {"thinking_level": "low"}
+        return None
 
     # Method 1: Google GenAI SDK Interactions API
-    for model_name in CANDIDATE_GEMINI_MODELS:
-        if model_name in _MODEL_RATE_LIMIT_COOLDOWNS and _MODEL_RATE_LIMIT_COOLDOWNS[model_name] > now:
-            continue
-        try:
-            from google import genai
+    try:
+        from google import genai
+        client = genai.Client(api_key=key, http_options={"timeout": 22000})
+    except Exception as sdk_init_err:
+        print(f"[OCR] GenAI SDK init skipped: {sdk_init_err}")
+        client = None
+        sdk_unavailable = True
 
-            client = genai.Client(api_key=key)
-            interaction = client.interactions.create(
-                model=model_name,
-                input=[
-                    {"type": "text", "text": prompt},
-                    {
-                        "type": "image",
-                        "data": b64_image,
-                        "mime_type": mime_type
-                    }
-                ]
-            )
-            if interaction and interaction.output_text:
-                latency_ms = int((time.time() - start_time) * 1000)
-                result_text = interaction.output_text.strip()
-                c_tokens = int(len(result_text.split()) * 1.3)
-                log_llm_telemetry(
-                    request_type="ocr_transcription",
-                    model_used=model_name,
-                    is_fallback=False,
-                    latency_ms=latency_ms,
-                    prompt_tokens=p_tokens,
-                    completion_tokens=c_tokens,
-                    total_tokens=p_tokens + c_tokens,
-                    estimated_cost_usd=round((p_tokens * 0.000075 + c_tokens * 0.0003) / 1000, 6),
-                    status="success"
-                )
-                print(f"[OCR] Successfully transcribed with GenAI Interactions API ({model_name}) in {latency_ms}ms!")
-                return result_text
-        except Exception as e:
-            err_str = str(e).lower()
-            if "429" in err_str or "rate limit" in err_str or "too_many_requests" in err_str:
-                _MODEL_RATE_LIMIT_COOLDOWNS[model_name] = time.time() + 7200
-                print(f"[OCR] Model {model_name} rate limit reached. Auto-cooling down for 2h.")
-            print(f"[OCR] GenAI Interactions ({model_name}) attempt: {e}")
-
-    # Method 2: Direct Google AI Studio Interactions REST Endpoint
-    for model_name in CANDIDATE_GEMINI_MODELS:
-        if model_name in _MODEL_RATE_LIMIT_COOLDOWNS and _MODEL_RATE_LIMIT_COOLDOWNS[model_name] > now:
-            continue
-        try:
-            url = "https://generativelanguage.googleapis.com/v1beta/interactions"
-            payload = {
-                "model": model_name,
-                "input": [
-                    {"type": "text", "text": prompt},
-                    {
-                        "type": "image",
-                        "data": b64_image,
-                        "mime_type": mime_type
-                    }
-                ]
-            }
-            req = urllib.request.Request(
-                url,
-                data=json.dumps(payload).encode('utf-8'),
-                headers={
-                    "Content-Type": "application/json",
-                    "x-goog-api-key": key,
-                    "Api-Revision": "2026-05-20"
+    if client is not None:
+        for model_name in CANDIDATE_GEMINI_MODELS:
+            if time.time() >= deadline:
+                print("[OCR] Per-page Gemini time budget reached; stopping retries.")
+                break
+            if model_name in _MODEL_RATE_LIMIT_COOLDOWNS and _MODEL_RATE_LIMIT_COOLDOWNS[model_name] > now:
+                continue
+            try:
+                kwargs = {
+                    "model": model_name,
+                    "input": [
+                        {"type": "text", "text": prompt},
+                        {
+                            "type": "image",
+                            "data": b64_image,
+                            "mime_type": mime_type
+                        }
+                    ],
+                    "timeout": 22.0,
                 }
-            )
-            with urllib.request.urlopen(req, timeout=30) as resp:
-                data = json.loads(resp.read().decode('utf-8'))
-                steps = data.get("steps", [])
-                output_texts = []
-                for step in steps:
-                    if step.get("type") == "model_output":
-                        for c in step.get("content", []):
-                            if c.get("type") == "text" and "text" in c:
-                                output_texts.append(c["text"])
-                latency_ms = int((time.time() - start_time) * 1000)
-                if output_texts:
-                    transcribed = "\n".join(output_texts).strip()
-                    c_tokens = int(len(transcribed.split()) * 1.3)
+                gen_cfg = _gen_config_for(model_name)
+                if gen_cfg:
+                    kwargs["generation_config"] = gen_cfg
+
+                interaction = client.interactions.create(**kwargs)
+                if interaction and interaction.output_text:
+                    latency_ms = int((time.time() - start_time) * 1000)
+                    result_text = interaction.output_text.strip()
+                    c_tokens = int(len(result_text.split()) * 1.3)
                     log_llm_telemetry(
                         request_type="ocr_transcription",
                         model_used=model_name,
@@ -432,32 +405,102 @@ def transcribe_with_gemini(image_path, api_key=None):
                         estimated_cost_usd=round((p_tokens * 0.000075 + c_tokens * 0.0003) / 1000, 6),
                         status="success"
                     )
-                    print(f"[OCR] Successfully transcribed via direct Interactions REST ({model_name}) in {latency_ms}ms!")
-                    return transcribed
-                if "output_text" in data and data["output_text"]:
-                    transcribed = data["output_text"].strip()
-                    c_tokens = int(len(transcribed.split()) * 1.3)
-                    log_llm_telemetry(
-                        request_type="ocr_transcription",
-                        model_used=model_name,
-                        is_fallback=False,
-                        latency_ms=latency_ms,
-                        prompt_tokens=p_tokens,
-                        completion_tokens=c_tokens,
-                        total_tokens=p_tokens + c_tokens,
-                        estimated_cost_usd=round((p_tokens * 0.000075 + c_tokens * 0.0003) / 1000, 6),
-                        status="success"
-                    )
-                    print(f"[OCR] Successfully transcribed via direct Interactions REST ({model_name}) in {latency_ms}ms!")
-                    return transcribed
-        except urllib.error.HTTPError as http_err:
-            err_body = http_err.read().decode('utf-8', errors='ignore')
-            print(f"[OCR] Interactions REST {model_name} HTTP {http_err.code}: {err_body}")
-            if http_err.code == 429:
-                _MODEL_RATE_LIMIT_COOLDOWNS[model_name] = time.time() + 7200
-                print(f"[OCR] Model {model_name} rate limit (429) hit. Auto-cooling down for 2h.")
-        except Exception as rest_err:
-            print(f"[OCR] Interactions REST {model_name} error: {rest_err}")
+                    print(f"[OCR] Successfully transcribed with GenAI Interactions API ({model_name}) in {latency_ms}ms!")
+                    return result_text
+            except Exception as e:
+                err_str = str(e).lower()
+                if "429" in err_str or "rate limit" in err_str or "too_many_requests" in err_str:
+                    _MODEL_RATE_LIMIT_COOLDOWNS[model_name] = time.time() + 7200
+                    print(f"[OCR] Model {model_name} rate limit reached. Auto-cooling down for 2h.")
+                if any(code in err_str for code in ("400", "403", "404", "429", "invalid", "not found")):
+                    tried_and_rejected.add(model_name)
+                print(f"[OCR] GenAI Interactions ({model_name}) attempt: {e}")
+
+    # Method 2: Direct Google AI Studio Interactions REST Endpoint (only if SDK unavailable or time remains)
+    if sdk_unavailable or time.time() < deadline:
+        for model_name in CANDIDATE_GEMINI_MODELS:
+            if time.time() >= deadline:
+                break
+            if model_name in tried_and_rejected:
+                continue
+            if model_name in _MODEL_RATE_LIMIT_COOLDOWNS and _MODEL_RATE_LIMIT_COOLDOWNS[model_name] > now:
+                continue
+            try:
+                url = "https://generativelanguage.googleapis.com/v1beta/interactions"
+                payload = {
+                    "model": model_name,
+                    "input": [
+                        {"type": "text", "text": prompt},
+                        {
+                            "type": "image",
+                            "data": b64_image,
+                            "mime_type": mime_type
+                        }
+                    ]
+                }
+                gen_cfg = _gen_config_for(model_name)
+                if gen_cfg:
+                    payload["generation_config"] = gen_cfg
+
+                req = urllib.request.Request(
+                    url,
+                    data=json.dumps(payload).encode('utf-8'),
+                    headers={
+                        "Content-Type": "application/json",
+                        "x-goog-api-key": key,
+                        "Api-Revision": "2026-05-20"
+                    }
+                )
+                with urllib.request.urlopen(req, timeout=22) as resp:
+                    data = json.loads(resp.read().decode('utf-8'))
+                    steps = data.get("steps", [])
+                    output_texts = []
+                    for step in steps:
+                        if step.get("type") == "model_output":
+                            for c in step.get("content", []):
+                                if c.get("type") == "text" and "text" in c:
+                                    output_texts.append(c["text"])
+                    latency_ms = int((time.time() - start_time) * 1000)
+                    if output_texts:
+                        transcribed = "\n".join(output_texts).strip()
+                        c_tokens = int(len(transcribed.split()) * 1.3)
+                        log_llm_telemetry(
+                            request_type="ocr_transcription",
+                            model_used=model_name,
+                            is_fallback=False,
+                            latency_ms=latency_ms,
+                            prompt_tokens=p_tokens,
+                            completion_tokens=c_tokens,
+                            total_tokens=p_tokens + c_tokens,
+                            estimated_cost_usd=round((p_tokens * 0.000075 + c_tokens * 0.0003) / 1000, 6),
+                            status="success"
+                        )
+                        print(f"[OCR] Successfully transcribed via direct Interactions REST ({model_name}) in {latency_ms}ms!")
+                        return transcribed
+                    if "output_text" in data and data["output_text"]:
+                        transcribed = data["output_text"].strip()
+                        c_tokens = int(len(transcribed.split()) * 1.3)
+                        log_llm_telemetry(
+                            request_type="ocr_transcription",
+                            model_used=model_name,
+                            is_fallback=False,
+                            latency_ms=latency_ms,
+                            prompt_tokens=p_tokens,
+                            completion_tokens=c_tokens,
+                            total_tokens=p_tokens + c_tokens,
+                            estimated_cost_usd=round((p_tokens * 0.000075 + c_tokens * 0.0003) / 1000, 6),
+                            status="success"
+                        )
+                        print(f"[OCR] Successfully transcribed via direct Interactions REST ({model_name}) in {latency_ms}ms!")
+                        return transcribed
+            except urllib.error.HTTPError as http_err:
+                err_body = http_err.read().decode('utf-8', errors='ignore')
+                print(f"[OCR] Interactions REST {model_name} HTTP {http_err.code}: {err_body}")
+                if http_err.code == 429:
+                    _MODEL_RATE_LIMIT_COOLDOWNS[model_name] = time.time() + 7200
+                    print(f"[OCR] Model {model_name} rate limit (429) hit. Auto-cooling down for 2h.")
+            except Exception as rest_err:
+                print(f"[OCR] Interactions REST {model_name} error: {rest_err}")
 
     print("[OCR] All Gemini transcription attempts failed. Falling back to local PyTorch OCR.")
     return None

@@ -4,11 +4,7 @@ import re
 from datetime import datetime, timezone
 from PIL import Image, ExifTags
 from werkzeug.utils import secure_filename
-from backend.services.ocr_service import (
-    extract_handwriting_text,
-    normalize_image_orientation,
-    segment_text_into_notes,
-)
+from backend.services.ocr_service import extract_handwriting_text, segment_text_into_notes
 
 ALLOWED_EXTENSIONS = {'png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp', 'tiff'}
 
@@ -83,10 +79,7 @@ def process_saved_image(save_path, unique_filename, original_name, file_size_byt
     Extracts metadata, transcribes handwriting/math/diagrams, and segments into drafts
     for an image that is already persisted on disk. Thread-safe for parallel worker execution.
     """
-    # Normalize EXIF/sideways orientation so both stored scan and OCR receive upright pixels
-    normalize_image_orientation(save_path, save_back=True)
-
-    if file_size_bytes is None or os.path.exists(save_path):
+    if file_size_bytes is None:
         file_size_bytes = os.path.getsize(save_path) if os.path.exists(save_path) else 0
 
     metadata = extract_image_metadata(save_path, original_name, file_size_bytes)

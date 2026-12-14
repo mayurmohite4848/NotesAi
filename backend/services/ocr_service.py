@@ -5,7 +5,7 @@ import json
 import base64
 import urllib.request
 import urllib.error
-from PIL import Image, ImageOps
+from PIL import Image
 
 _EASYOCR_READER = None
 
@@ -171,124 +171,15 @@ except ImportError:
     from db import log_llm_telemetry
 
 CANDIDATE_GEMINI_MODELS = [
+    "gemini-3.5-flash-lite",
+    "gemini-2.0-flash",
     "gemini-2.5-flash",
     "gemini-3.5-flash",
-    "gemini-3.6-flash",
-    "gemini-2.0-flash",
-    "gemini-3.5-flash-lite"
+    "gemini-3.6-flash"
 ]
 
 # In-memory circuit breaker: caches rate-limited models so subsequent pages skip them instantly
 _MODEL_RATE_LIMIT_COOLDOWNS = {}
-
-
-def _detect_sideways_rotation_angle(gray_img):
-    """
-    Detects if a landscape image is a portrait handwritten notebook page shot sideways.
-    In upright ruled notebooks, horizontal lines and text rows create strong row-to-row variance.
-    When rotated 90 degrees, those lines become vertical stripes (col variance >> row variance).
-    Returns 270 (rotate 90 deg CW), 90 (rotate 90 deg CCW), or 0 (leave unchanged).
-    """
-    w, h = gray_img.size
-    if min(w, h) < 400 or w <= h * 1.18:
-        return 0
-
-    sample_n = 120
-    small = gray_img.resize((sample_n, sample_n))
-    pixels = list(small.get_flattened_data() if hasattr(small, "get_flattened_data") else small.getdata())
-
-    row_means = [sum(pixels[y * sample_n:(y + 1) * sample_n]) / sample_n for y in range(sample_n)]
-    col_means = [sum(pixels[x::sample_n]) / sample_n for x in range(sample_n)]
-
-    def _variance(vals):
-        mean = sum(vals) / len(vals)
-        return sum((v - mean) ** 2 for v in vals) / len(vals)
-
-    row_var = _variance(row_means)
-    col_var = _variance(col_means)
-
-    if col_var > max(10.0, row_var * 1.4):
-        strip_w = max(1, sample_n // 6)
-        left_mean = sum(col_means[:strip_w]) / strip_w
-        right_mean = sum(col_means[-strip_w:]) / strip_w
-        if right_mean > left_mean + 6.0:
-            return 90
-        return 270
-
-    return 0
-
-
-def normalize_image_orientation(image_path, save_back=True):
-    """
-    Applies EXIF orientation transpose and corrects sideways handwritten notebook photos.
-    Optionally writes the normalized upright image back to disk so stored scans and OCR match.
-    """
-    try:
-        with Image.open(image_path) as img:
-            exif_before = img.getexif().get(274, 1)
-            upright = ImageOps.exif_transpose(img)
-            changed = (exif_before != 1) or (upright.size != img.size)
-
-            if exif_before == 1:
-                angle = _detect_sideways_rotation_angle(upright.convert("L"))
-                if angle == 270:
-                    upright = upright.transpose(Image.Transpose.ROTATE_270)
-                    changed = True
-                elif angle == 90:
-                    upright = upright.transpose(Image.Transpose.ROTATE_90)
-                    changed = True
-
-            if save_back and changed:
-                ext = os.path.splitext(image_path)[1].lower()
-                if ext in (".jpg", ".jpeg"):
-                    if upright.mode not in ("RGB", "L"):
-                        upright = upright.convert("RGB")
-                    upright.save(image_path, format="JPEG", quality=95)
-                else:
-                    upright.save(image_path)
-            return changed
-    except Exception as e:
-        print(f"[OCR] Orientation normalization skipped for {image_path}: {e}")
-        return False
-
-
-def _prepare_image_bytes_for_ocr(image_path):
-    """
-    Loads an image as upright bytes ready for multi-modal Gemini Vision OCR.
-    Normalizes EXIF/sideways orientation in-memory and preserves crisp resolution.
-    """
-    ext = os.path.splitext(image_path)[1].lower().replace('.', '')
-    default_mime = "image/jpeg" if ext in ("jpg", "jpeg") else (f"image/{ext}" if ext else "image/jpeg")
-
-    try:
-        with Image.open(image_path) as img:
-            exif_before = img.getexif().get(274, 1)
-            upright = ImageOps.exif_transpose(img)
-            changed = (exif_before != 1) or (upright.size != img.size)
-
-            if exif_before == 1:
-                angle = _detect_sideways_rotation_angle(upright.convert("L"))
-                if angle == 270:
-                    upright = upright.transpose(Image.Transpose.ROTATE_270)
-                    changed = True
-                elif angle == 90:
-                    upright = upright.transpose(Image.Transpose.ROTATE_90)
-                    changed = True
-
-            if not changed:
-                with open(image_path, "rb") as f:
-                    return f.read(), default_mime
-
-            buf = io.BytesIO()
-            fmt = "PNG" if ext == "png" else "JPEG"
-            if fmt == "JPEG" and upright.mode not in ("RGB", "L"):
-                upright = upright.convert("RGB")
-            save_kwargs = {"quality": 95} if fmt == "JPEG" else {}
-            upright.save(buf, format=fmt, **save_kwargs)
-            return buf.getvalue(), ("image/png" if fmt == "PNG" else "image/jpeg")
-    except Exception:
-        with open(image_path, "rb") as f:
-            return f.read(), default_mime
 
 def transcribe_with_gemini(image_path, api_key=None):
     """
@@ -305,36 +196,30 @@ def transcribe_with_gemini(image_path, api_key=None):
 
     prompt = (
         "You are an expert multi-modal academic handwriting transcription assistant.\n"
-        "First verify the page orientation (if handwritten lines are sideways or rotated, orient them upright mentally), then carefully transcribe all handwritten and printed text, mathematical equations, tables, diagrams, and statistical plots into ONE complete, well-organized note.\n\n"
+        "Carefully transcribe all handwritten and printed English text, mathematical equations, and diagrams from this notebook page into ONE complete, well-organized note.\n\n"
         "Formatting & Extraction Rules:\n"
         "1. MAIN HEADING: Put the main topic/heading on the very first line (e.g. # Advanced Exploratory Data Analysis).\n"
-        "2. ACCURACY & NUMBERS: Accurately decipher cursive handwriting, bullets, exponents (e.g. write `$10^9$` not `109`), and fractions. Do NOT invent or alter values, and preserve mathematical/ML tokens (`min`, `max`, `fn`, `exp`, `log`, `cov`, `var`, `avg`, `diff`) verbatim.\n"
-        "3. TABLES & MATRICES: Transcribe all handwritten tables, contingency tables, and confusion matrices as GitHub-Flavored Markdown tables (`| Col1 | Col2 |` with `| --- | --- |`). Double-check row totals, column totals, and grand totals against the digits in the table so numbers like `50` vs `80` or `1050` vs `1080` are read accurately. Leave blank cells empty rather than shifting columns. Never use `&nbsp;` or HTML tags.\n"
-        "4. MATHEMATICAL EQUATIONS (LaTeX): Convert all handwritten equations, variables, Greek letters, bars (`\\bar{x}`), hats (`\\hat{y}`), summations, integrals, fractions, and matrices into standard LaTeX/KaTeX:\n"
-        "   - Use `$equation$` for inline math and `$$equation$$` on separate lines for display equations.\n"
-        "   - Never use Unicode combining marks or Unicode subscripts inside text or code blocks; always use LaTeX (`$\\bar{x}$`, `$w_1$`) in prose or plain ASCII (`x_bar`, `w1`) inside diagrams/charts.\n"
-        "5. STRUCTURAL DIAGRAMS vs. QUANTITATIVE PLOTS:\n"
-        "   - Use `mermaid` ONLY for structural/relational diagrams (flowcharts, ML pipelines, decision trees, neural network layers, state machines, hierarchies). Keep node labels plain readable ASCII (no LaTeX backslashes, no `&nbsp;`, no inline `style` statements):\n"
-        "     ```mermaid\n"
-        "     flowchart TD\n"
-        "         A[Raw Data] --> B[Preprocessing]\n"
-        "     ```\n"
-        "   - NEVER force statistical charts, XY curves, scatter plots, boxplots, histograms, ROC curves, elbow curves, bias-variance tradeoffs, cost parabolas, or vector geometry into `graph TD` boxes.\n"
-        "   - Instead, transcribe EVERY quantitative plot/curve/geometry sketch as a clean `chart` JSON block using one of these exact types (`line`, `scatter`, `boxplot`, `bar`, `vectors`):\n"
-        "     ```chart\n"
-        "     {\"type\": \"line\", \"title\": \"Prediction Error vs Model Complexity\", \"xLabel\": \"Model Complexity\", \"yLabel\": \"Prediction Error\", \"series\": [{\"name\": \"Training Data\", \"smooth\": true, \"points\": [[1,8],[3,4],[5,1.5],[8,0.5]]}, {\"name\": \"Testing Data\", \"smooth\": true, \"points\": [[1,8.5],[3,4.2],[5,2.5],[8,7.5]]}]}\n"
-        "     ```\n"
-        "     For scatter plots (`\"type\": \"scatter\"`), include `\"points\": [[x,y], ...]` or `\"pointLabels\": [{\"x\": 2, \"y\": 8, \"label\": \"Linear Regression\"}]` and optional `\"crosshairs\": {\"x\": 5, \"y\": 5, \"xLabel\": \"x_bar\", \"yLabel\": \"y_bar\"}` or `\"trendLine\": [[x1,y1],[x2,y2]]`.\n"
-        "     For boxplots (`\"type\": \"boxplot\"`), include `\"boxes\": [{\"label\": \"X\", \"min\": 10, \"q1\": 25, \"median\": 50, \"q3\": 75, \"max\": 90, \"outliers\": [98, 105]}]`, `\"axisLabel\": \"Value\"`.\n"
-        "     For histograms/bars (`\"type\": \"bar\"`), include `\"xLabel\"`, `\"yLabel\"`, `\"labels\": [...]`, `\"values\": [...]`.\n"
-        "     For 2D vector/angle geometry (`\"type\": \"vectors\"`), include `\"vectors\": [{\"label\": \"w1\", \"x\": 3, \"y\": 4}, {\"label\": \"w2\", \"x\": 5, \"y\": 0}]`, optional `\"angleLabel\": \"theta\"`.\n"
-        "     For ROC/AUC curves, set `\"areaFill\": true` on curve series.\n"
-        "6. EXPAND CASUAL SHORTHAND: Expand casual handwritten English shorthand (e.g. `w/`, `b/c`, `mgmt`, `reqs`) into clear English, while keeping math/ML terms intact.\n"
-        "7. STRUCTURE & OUTPUT ONLY: Organize with Markdown headers (`##`, `###`) and bullet points. Return ONLY the transcribed note without intro or outro."
+        "2. ACCURACY: Accurately decipher cursive, messy handwriting, notes, bullets, and abbreviations.\n"
+        "3. MATHEMATICAL EQUATIONS (LaTeX): Convert all handwritten math equations, formulas, variables, Greek letters, summations, integrals, fractions, and matrices into standard LaTeX/KaTeX syntax:\n"
+        "   - Use inline math `$equation$` for formulas inside sentences (e.g., `$f(x) = \\sigma(W^T x + b)$` or `$\\mu = \\frac{1}{N} \\sum x_i$`).\n"
+        "   - Use block display math `$$equation$$` on separate lines for major equations.\n"
+        "4. DIAGRAMS & FLOWCHARTS (Mermaid): If there are hand-drawn sketches, workflow charts, flowcharts, decision trees, state machines, sequence diagrams, or system architecture boxes, transcribe and convert them into clean, valid Mermaid diagrams inside codeblocks:\n"
+        "   ```mermaid\n"
+        "   graph TD\n"
+        "       A[Raw Data] --> B[Preprocessing]\n"
+        "       B --> C[Feature Engineering]\n"
+        "   ```\n"
+        "5. EXPAND SHORTHAND: Expand common handwritten shorthand (e.g. w/, b/c, mgmt, reqs, arch, db, fn) into clear standard terms.\n"
+        "6. STRUCTURE: Organize clearly into sections using Markdown headers (`##`, `###`), bullet points, and definitions.\n"
+        "7. OUTPUT ONLY: Return ONLY the transcribed note without conversational intro or outro."
     )
 
-    image_bytes, mime_type = _prepare_image_bytes_for_ocr(image_path)
+    with open(image_path, "rb") as f:
+        image_bytes = f.read()
+
     b64_image = base64.b64encode(image_bytes).decode('utf-8')
+    ext = os.path.splitext(image_path)[1].lower().replace('.', '')
+    mime_type = "image/jpeg" if ext in ("jpg", "jpeg") else (f"image/{ext}" if ext else "image/jpeg")
 
     p_tokens = int(len(prompt.split()) * 1.3) + 258  # 258 image tokens estimate
     now = time.time()

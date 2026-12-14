@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { Copy, Check } from 'lucide-react';
 import MathViewer from './MathViewer';
 import MermaidViewer from './MermaidViewer';
+import ChartViewer from './ChartViewer';
 
 export default function NoteContentRenderer({ 
   content = '', 
@@ -167,6 +168,9 @@ export default function NoteContentRenderer({
     return segments.map((seg, sIdx) => {
       if (seg.type === 'code') {
         const lang = seg.language;
+        if (lang === 'chart') {
+          return <ChartViewer key={`chart-${sIdx}`} chartCode={seg.code} />;
+        }
         if (lang === 'mermaid') {
           return <MermaidViewer key={`mermaid-${sIdx}`} chartCode={seg.code} />;
         }
@@ -351,6 +355,102 @@ export default function NoteContentRenderer({
               </span>
             </div>
           );
+        }
+        // Markdown Pipe Table
+        else if (
+          trimmed.includes('|') &&
+          i + 1 < lines.length &&
+          lines[i + 1].trim().includes('|') &&
+          /^\|?[\s:\-]+\|[\s:\-|]*$/.test(lines[i + 1].trim())
+        ) {
+          const splitRow = (rowStr) => {
+            let s = rowStr.trim();
+            if (s.startsWith('|')) s = s.slice(1);
+            if (s.endsWith('|')) s = s.slice(0, -1);
+            return s.split('|').map((c) => c.trim());
+          };
+
+          const headers = splitRow(trimmed);
+          const bodyRows = [];
+          let j = i + 2;
+          while (j < lines.length && lines[j].trim().includes('|')) {
+            const rowCells = splitRow(lines[j]);
+            while (rowCells.length < headers.length) rowCells.push('');
+            bodyRows.push(rowCells.slice(0, headers.length));
+            j++;
+          }
+
+          renderedLines.push(
+            <div
+              key={`tbl-${sIdx}-${i}`}
+              tabIndex={0}
+              role="region"
+              aria-label="Note data table"
+              style={{
+                overflowX: 'auto',
+                maxWidth: '100%',
+                margin: '12px 0',
+                borderRadius: '8px',
+                border: '1px solid rgba(99, 102, 241, 0.25)',
+                background: 'rgba(15, 23, 42, 0.55)'
+              }}
+            >
+              <table style={{
+                width: '100%',
+                borderCollapse: 'separate',
+                borderSpacing: 0,
+                fontSize: '0.88rem',
+                textAlign: 'left'
+              }}>
+                <thead style={{ position: 'sticky', top: 0, zIndex: 1, background: 'rgba(99, 102, 241, 0.2)' }}>
+                  <tr>
+                    {headers.map((h, hIdx) => (
+                      <th
+                        key={hIdx}
+                        scope="col"
+                        style={{
+                          padding: '9px 12px',
+                          fontWeight: 700,
+                          color: '#e0e7ff',
+                          borderBottom: '1px solid rgba(99, 102, 241, 0.35)',
+                          borderRight: hIdx < headers.length - 1 ? '1px solid rgba(255, 255, 255, 0.08)' : 'none',
+                          whiteSpace: 'nowrap'
+                        }}
+                      >
+                        {renderInlineStyles(h, `th-${sIdx}-${i}-${hIdx}`)}
+                      </th>
+                    ))}
+                  </tr>
+                </thead>
+                <tbody>
+                  {bodyRows.map((row, rIdx) => (
+                    <tr
+                      key={rIdx}
+                      style={{
+                        background: rIdx % 2 === 1 ? 'rgba(255, 255, 255, 0.025)' : 'transparent'
+                      }}
+                    >
+                      {row.map((cell, cIdx) => (
+                        <td
+                          key={cIdx}
+                          style={{
+                            padding: '8px 12px',
+                            color: '#e2e8f0',
+                            borderBottom: rIdx < bodyRows.length - 1 ? '1px solid rgba(255, 255, 255, 0.06)' : 'none',
+                            borderRight: cIdx < headers.length - 1 ? '1px solid rgba(255, 255, 255, 0.06)' : 'none'
+                          }}
+                        >
+                          {renderInlineStyles(cell, `td-${sIdx}-${i}-${rIdx}-${cIdx}`)}
+                        </td>
+                      ))}
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          );
+
+          i = j - 1;
         }
         // Normal Paragraph
         else {
